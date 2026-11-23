@@ -4,17 +4,26 @@
  * Включается только в браузере, где localStorage.csai_demo === '1'. У остальных сотрудников скрипт
  * сразу выходит: ничего не вставляет, не логирует, не заводит таймеров.
  *
- * Данные карточки тестовые и зашиты в файл. Сетевых запросов нет.
+ * Два режима данных:
+ *   - демо (по умолчанию): данные карточки тестовые и зашиты в файл, сетевых запросов нет;
+ *   - сервис (localStorage.csai_demo_api = адрес): карточка приходит из one-support-assistant
+ *     (POST {адрес}/v1/panel/cases/{CurrentCaseId}/hint), туда же уходят события и отзывы
+ *     (POST {адрес}/v1/panel/hints/{request_id}/events), список тем - GET {адрес}/v1/panel/topics.
+ *     Сетевые запросы есть только в этом режиме и только по адресу из флага. В сервис уходят номер
+ *     обращения, staff_id, триггер, ID ответа, выбранная тема, тип события, процент правки и причина
+ *     «Плохо»; тексты поля ответа, переписки и значение «ID Умскул» не уходят.
  * Со страницы читается только: переменная CurrentCaseId, разметка (где правая колонка, поле ответа
  * и кнопка «Отправить», по тегам, id, классам и подписям кнопок), содержимое поля ответа - чтобы
  * спросить «Заменить?» и «Вернуть как было», и в состоянии «Нет ID Умскул» - пусто ли поле «ID Умскул»
- * в «Данных пользователя». Содержимое полей не логируется и никуда не уходит.
+ * в «Данных пользователя». Содержимое полей, текст черновика и значения фактов не логируются.
  *
  * Настройки (localStorage):
  *   csai_demo = '1'                    - включить демо;
  *   csai_demo_layout = '2' | '1'       - карточка и полоса над полем ответа (по умолчанию) / кнопки в карточке, без полосы;
  *   csai_demo_send_cases = '[123,456]' - CurrentCaseId, где «Отправить» нажимает штатную кнопку;
- *   csai_demo_state = 'noid'           - начать с «Нет ID Умскул» и ждать, когда заполнят поле «ID Умскул».
+ *   csai_demo_state = 'noid'           - (только демо) начать с «Нет ID Умскул» и ждать, когда заполнят поле «ID Умскул»;
+ *   csai_demo_api = 'http://localhost:8000' - режим сервиса: адрес one-support-assistant, без «/» в конце;
+ *   csai_demo_staff_id = '77'          - staff_id для сервиса (целое > 0), по умолчанию 1.
  */
 (function () {
   'use strict';
@@ -38,10 +47,14 @@
   }
 
   function start() {
-    const VERSION = '2026-11-19.1';
+    const VERSION = '2026-11-20.1';
     const LAYOUT_KEY = 'csai_demo_layout';
     const SEND_KEY = 'csai_demo_send_cases';
     const STATE_KEY = 'csai_demo_state';
+    const API_KEY = 'csai_demo_api';
+    const STAFF_KEY = 'csai_demo_staff_id';
+    const HINT_TIMEOUT_MS = 15000;
+    const EVENT_TIMEOUT_MS = 8000;
     const POLL_MS = 1000;
     const ID_POLL_MS = 3000;
     const REBUILD_MS = 1300;
@@ -102,6 +115,181 @@
     };
     const BAD = ['не та тема', 'неверный факт', 'устарело', 'не тот вариант шаблона', 'тон или длина', 'ответ не нужен'];
 
+    /* ---------- чистые функции: разбор ответа сервиса, тела запросов, процент правки ----------
+     * Без DOM, сети и переменных снаружи блока: блок между метками вырезается и проверяется в node. */
+    // csai-pure-begin
+    function pad2(n) { return (n < 10 ? '0' : '') + n; }
+    function norm(s) { return String(s || '').replace(/ /g, ' ').replace(/\s+/g, ' ').trim(); }
+    function lev(a, b) {
+      const n = b.length;
+      let prev = [];
+      for (let j = 0; j <= n; j++) prev.push(j);
+      for (let i = 1; i <= a.length; i++) {
+        const row = [i];
+        for (let j = 1; j <= n; j++) {
+          row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        }
+        prev = row;
+      }
+      return prev[n];
+    }
+    // Процент правки: расстояние Левенштейна к длине вставленного текста, минимум 1 при любой правке (контракт §6.4).
+    function editPercent(text, base) {
+      const d = lev(norm(text), norm(base));
+      if (d === 0) return 0;
+      return Math.max(1, Math.round(d / Math.max(base.length, 1) * 100));
+    }
+    function editLabel(text, base) {
+      const p = editPercent(text, base);
+      return p === 0 ? 'без правок' : 'правка ' + p + '%';
+    }
+    // Время ответа сервиса - по МСК (UTC+3 круглый год), как подписи «Slots · 14:02» в макете.
+    function mskTime(iso) {
+      const t = Date.parse(String(iso || ''));
+      if (!isFinite(t)) return '';
+      const d = new Date(t + 3 * 3600 * 1000);
+      return pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes());
+    }
+    const SRC_LABEL = {slots: 'Slots', tutor: 'платформа', omnidesk: 'Омнидеск', derived: 'расчёт', template: 'шаблон КС'};
+    function srcLine(source, asOf) {
+      const s = SRC_LABEL[source] || (source ? String(source) : '');
+      const t = asOf ? mskTime(asOf) : '';
+      return [s, t].filter(Boolean).join(' · ');
+    }
+    const PICK_CODES = ['masking.failed', 'model.unavailable', 'model.invalid_output'];
+    const HUMAN_CODES = ['guard.red_list', 'model.needs_human'];
+    const BAD_REASON = {'не та тема': 'wrong_topic', 'неверный факт': 'wrong_fact', 'устарело': 'outdated',
+      'не тот вариант шаблона': 'wrong_template_variant', 'тон или длина': 'tone_or_length', 'ответ не нужен': 'not_needed'};
+    const FACT_STATUS = {empty: 'нет данных', unavailable: 'недоступно', ambiguous: 'неоднозначно'};
+    function str(v) { return v === null || v === undefined ? '' : String(v); }
+    function arr(v) { return Array.isArray(v) ? v : []; }
+    // Ссылки из ответа - только абсолютные http(s): заглушки вида «<platform_admin>/...» и javascript: не рисуются.
+    function safeUrl(u) { return typeof u === 'string' && /^https?:\/\/[^\s<>"]+$/i.test(u) ? u : null; }
+    function hintKind(r, reason, draft) {
+      if (r.status === 'preparing') return 'preparing';
+      if (r.status === 'failed') return 'failed';
+      if (reason) {
+        if (reason.code === 'client.no_umskul_id') return 'noid';
+        if (PICK_CODES.indexOf(reason.code) >= 0) return 'pick';
+        if (HUMAN_CODES.indexOf(reason.code) >= 0) return 'human';
+        return 'nohint';
+      }
+      if (r.mode === 'human_only') return 'human';
+      return draft ? 'ready' : 'nohint';
+    }
+    function draftModel(d) {
+      if (!d || typeof d.text !== 'string' || !d.text) return null;
+      const parts = arr(d.parts).map(p => {
+        if (!p || typeof p !== 'object') return '';
+        if (p.type === 'sub') {
+          return {v: str(p.value), what: str(p.what) || 'Подставлено', src: srcLine(p.source, p.as_of), warn: !!p.warn, note: str(p.note)};
+        }
+        if (p.type === 'fill') return {v: str(p.label), fill: true, what: 'Заполните сами', src: '', note: str(p.note)};
+        return str(p.value);
+      });
+      const joined = parts.map(p => (typeof p === 'string' ? p : p.v)).join('');
+      // Части не сложились в text - показываем text целиком: в поле вставится ровно то, что видно в карточке.
+      return {parts: norm(joined) === norm(d.text) ? parts : [d.text], text: d.text, unfilled: !!d.has_unfilled,
+        tpl: str(d.template && d.template.label), checks: arr(d.checks).map(c => ({ok: !!(c && c.passed), label: str(c && c.label)}))};
+    }
+    // Ответ POST .../hint → модель карточки (та же форма, что у демо-данных).
+    function hintModel(r) {
+      if (!r || typeof r !== 'object' || typeof r.request_id !== 'string' || !r.request_id) throw new Error('в ответе нет request_id');
+      const reason = r.no_draft_reason && r.no_draft_reason.code
+        ? {code: str(r.no_draft_reason.code), text: str(r.no_draft_reason.text)} : null;
+      const failure = r.failure ? {code: str(r.failure.code), text: str(r.failure.text || r.failure.message)} : null;
+      const draft = draftModel(r.draft);
+      const t = r.topic && r.topic.topic_id ? r.topic : null;
+      const c = r.confidence && typeof r.confidence === 'object' ? r.confidence : null;
+      return {
+        rid: r.request_id, kind: hintKind(r, reason, draft), mode: str(r.mode), reason, failure, draft,
+        topic: t ? {id: str(t.topic_id), name: str(t.title) || str(t.topic_id), sub: str(t.subtitle), byManager: t.selected_by === 'manager',
+          alts: arr(t.alternatives).filter(a => a && a.topic_id).map(a => ({id: str(a.topic_id), title: str(a.title) || str(a.topic_id)}))} : null,
+        conf: c ? {pct: Math.max(0, Math.min(100, Math.round(Number(c.percent) || 0))),
+          steps: arr(c.steps).filter(s => s && s.label).map(s => [s.status === 'warn' ? 'warn' : 'ok', str(s.label)])} : null,
+        // Строки «!» под темой - только warnings[] (контракт §6.2), не пункты уверенности.
+        warns: arr(r.warnings).map(w => str(w && w.text)).filter(Boolean),
+        firstDo: arr(r.first_do).map(str).filter(Boolean),
+        facts: arr(r.facts).filter(f => f && f.key).map(f => {
+          const st = str(f.status) || 'found';
+          const note = st !== 'found' ? FACT_STATUS[st] || st : '';
+          return {k: str(f.key), l: str(f.label) || str(f.key), v: f.value !== null && f.value !== undefined ? str(f.value) : (note || 'нет данных'),
+            m: [srcLine(f.source, f.as_of), f.value !== null && f.value !== undefined ? note : ''].filter(Boolean).join(' · '),
+            w: st !== 'found', url: safeUrl(f.url)};
+        }),
+        regs: arr(r.regulations).filter(g => g && g.title).map(g => ({title: str(g.title), url: safeUrl(g.url), section: str(g.section)})),
+        handoff: r.handoff && r.handoff.title ? str(r.handoff.title) : '',
+        why: {lead: str(r.why && r.why.lead), items: arr(r.why && r.why.items).filter(i => i && i.label).map(i => [str(i.label), str(i.text)])},
+        msgTime: r.answered_message_at ? mskTime(r.answered_message_at) : '',
+        fromCache: !!r.from_cache, stale: !!r.stale,
+      };
+    }
+    const TRIGGERS = ['open', 'refresh', 'umskul_id_filled', 'topic_changed', 'client_appended'];
+    // Тело POST .../hint: лишние поля сервис не принимает (422), parent_request_id обязателен при любом trigger кроме open.
+    function hintBody(trigger, opts, staffId, version) {
+      if (TRIGGERS.indexOf(trigger) < 0) throw new Error('неизвестный trigger ' + trigger);
+      const o = opts || {};
+      if (trigger !== 'open' && !o.parent) throw new Error('trigger ' + trigger + ' без parent_request_id');
+      return {staff_id: staffId, trigger, topic_override: o.topicId ? {topic_id: String(o.topicId), scenario_id: null} : null,
+        parent_request_id: trigger === 'open' ? null : String(o.parent), panel_version: version};
+    }
+    const SENT_VIA = ['panel_button', 'native_after_insert'];
+    // Тело POST .../events: только поля своего типа (лишние - 422).
+    function eventBody(type, extra, eventId, occurredAt) {
+      const e = extra || {};
+      const b = {event_id: eventId, type, occurred_at: occurredAt};
+      if (['shown', 'inserted', 'reverted', 'bad_cancelled'].indexOf(type) >= 0) return b;
+      if (type === 'sent') {
+        if (!(Number.isInteger(e.edit_percent) && e.edit_percent >= 0)) throw new Error('edit_percent не целое >= 0');
+        if (SENT_VIA.indexOf(e.sent_via) < 0) throw new Error('sent_via ' + e.sent_via);
+        b.edit_percent = e.edit_percent;
+        b.sent_via = e.sent_via;
+        return b;
+      }
+      if (type === 'bad') {
+        const codes = Object.keys(BAD_REASON).map(k => BAD_REASON[k]);
+        if (codes.indexOf(e.reason) < 0) throw new Error('reason ' + e.reason);
+        b.reason = e.reason;
+        return b;
+      }
+      if (type === 'fact_flagged') {
+        if (!e.fact_key || typeof e.flagged !== 'boolean') throw new Error('fact_key или flagged');
+        b.fact_key = String(e.fact_key);
+        b.flagged = e.flagged;
+        return b;
+      }
+      throw new Error('неизвестный тип события ' + type);
+    }
+    // csai-pure-end
+
+    // Демо-данные в форме модели карточки: рендер один для демо и для ответа сервиса.
+    const DEMO_MODEL = {
+      rid: FIRST_RID, kind: 'ready', mode: 'action', reason: null, failure: null,
+      draft: {parts: DRAFT, text: DRAFT_TEXT, unfilled: false, tpl: TOPIC.tpl, checks: [{ok: true, label: TOPIC.check}]},
+      topic: {id: 'demo', name: TOPIC.name, sub: TOPIC.sub, byManager: false, alts: []},
+      conf: {pct: CONF_PCT, steps: CONF.map(c => [c[0], c[1]])},
+      warns: CONF_PCT < 100 ? CONF.filter(c => c[0] === 'warn').map(c => c[1]) : [],
+      firstDo: [], facts: FACTS, regs: [], handoff: '', why: WHY, msgTime: MSG_TIME, fromCache: false, stale: false,
+    };
+    const DEMO_NOID = Object.assign({}, DEMO_MODEL, {why: WHY_NOID});
+    const EMPTY_MODEL = {rid: '', kind: 'nohint', mode: '', reason: null, failure: null, draft: null, topic: null, conf: null,
+      warns: [], firstDo: [], facts: [], regs: [], handoff: '', why: {lead: '', items: []}, msgTime: '', fromCache: false, stale: false};
+
+    /* ---------- режим сервиса: адрес и staff_id ---------- */
+    function readApi() {
+      const raw = String(lsGet(API_KEY) || '').trim();
+      if (!raw) return {base: '', bad: ''};
+      const v = raw.replace(/\/+$/, '');
+      return /^https?:\/\/[^\s/?#]+$/i.test(v) ? {base: v, bad: ''} : {base: '', bad: raw.slice(0, 60)};
+    }
+    let API = readApi();
+    function apiOn() { return !!API.base; }
+    function readStaff() {
+      const raw = String(lsGet(STAFF_KEY) || '').trim();
+      const n = Number(raw);
+      return raw && Number.isInteger(n) && n > 0 ? n : 1;
+    }
+
     /* ---------- состояние ---------- */
     const OPEN_DEFAULT = {conf: false, facts: false, why: false, fb: false, diag: false};
     const S = freshState();
@@ -109,12 +297,24 @@
       return {
         caseId: null, collapsed: false,
         open: Object.assign({}, OPEN_DEFAULT, {diag: !!keepDiag}),
-        mode: 'ready', // ready | noid | rebuilding
-        idBase: null, rebuildHow: '', clickedAt: 0, busy: false, rid: FIRST_RID, ridShown: '',
+        // ready | noid | rebuilding (демо); в режиме сервиса ещё loading | human | nohint | pick | error
+        mode: 'ready',
+        idBase: null, rebuildHow: '', clickedAt: 0, busy: false, rid: apiOn() ? '' : FIRST_RID, ridShown: '',
         phase: 'idle', // idle | confirm | inserting | inserted | sending | sent
         confirmFor: null, notice: null, prev: null, insertedFor: null,
-        sent: null, bad: null, flags: {}, tok: 0,
+        sent: null, bad: null, badState: '', badSend: null, flags: {}, tok: 0,
+        // режим сервиса: модель карточки из ответа, последний полученный ID ответа, номер запроса, ошибка
+        hint: null, lastRid: '', reqSeq: 0, loadHow: '', loadTopic: '', err: null,
       };
+    }
+    // Модель карточки: ответ сервиса или зашитые демо-данные.
+    function cur() {
+      if (apiOn()) return S.hint || EMPTY_MODEL;
+      return S.mode === 'noid' ? DEMO_NOID : DEMO_MODEL;
+    }
+    function draftText() {
+      const d = cur().draft;
+      return d ? d.text : '';
     }
     function resetState() {
       const keep = S.open.diag;
@@ -128,10 +328,10 @@
       send: 'ещё не искали', strip: '-', css: '-', redactor: '-', insert: '-', undo: '-', sendRes: '-',
       idField: 'не проверяется - нет csai_demo_state=noid', noidFlag: false,
       remounts: 0, remountTimes: [], pausedUntil: 0, csp: [], events: [],
+      req: '-', ev: {ok: 0, fail: 0, last: '-'},
     };
 
     /* ---------- журнал ---------- */
-    function pad2(n) { return (n < 10 ? '0' : '') + n; }
     function hhmmss(d) {
       d = d || new Date();
       return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
@@ -269,7 +469,6 @@
       });
       return svg;
     }
-    function norm(s) { return String(s || '').replace(/ /g, ' ').replace(/\s+/g, ' ').trim(); }
     function plural(n, one, few, many) {
       const m10 = n % 10, m100 = n % 100;
       if (m10 === 1 && m100 !== 11) return one;
@@ -870,7 +1069,7 @@
     }
     function hasForeignText(ed) {
       const t = norm(edRead(ed));
-      return t !== '' && t !== norm(DRAFT_TEXT);
+      return t !== '' && t !== norm(draftText());
     }
     function snapshot(ed) {
       const omni = omniEditor(ed);
@@ -899,14 +1098,15 @@
       const sendBtn = R.send && R.send.el;
       const wasDisabled = sendBtn ? isDisabled(sendBtn) || !visible(sendBtn) : null;
       const insertAt = Date.now();
-      const r = await edWrite(ed, DRAFT_TEXT);
+      const text = draftText();
+      const r = await edWrite(ed, text);
       D.insert = hhmmss() + ' · ' + label + ' · ' + describe(ed.el) + (r.focus ? ' · ' + r.focus : '') + ' · ' + (r.steps.join(' → ') || 'без шагов')
         + ' · ' + (r.ok ? 'поле видит текст ✓ (' + norm(edRead(ed)).length + ' знаков)' : 'текст в поле не принят ✗')
         + (r.srcNote ? ' · ' + r.srcNote : '');
       if (r.ok) {
         log('вставка (' + label + '): ок, ID ответа ' + S.rid + ', ' + (r.focus ? r.focus + ', ' : '') + 'способ: ' + r.steps.join(' → '));
       } else {
-        warn('вставка (' + label + ') не принята редактором: ожидалось ' + norm(DRAFT_TEXT).length + ' знаков, в поле '
+        warn('вставка (' + label + ') не принята редактором: ожидалось ' + norm(text).length + ' знаков, в поле '
           + norm(edRead(ed)).length + '; поле ' + describe(ed.el) + (r.focus ? '; ' + r.focus : '') + '; шаги: ' + (r.steps.join(' → ') || 'нет')
           + (r.srcNote ? '; ' + r.srcNote : ''));
       }
@@ -914,7 +1114,7 @@
       if (r.ok && sendBtn && wasDisabled) {
         setTimeout(() => {
           // Скрипт уже нажал «Отправить» или черновика в поле уже нет - состояние кнопки ни о чём не говорит.
-          if (S.clickedAt >= insertAt || !ed.el.isConnected || norm(edRead(ed)) !== norm(DRAFT_TEXT)) return;
+          if (S.clickedAt >= insertAt || !ed.el.isConnected || norm(edRead(ed)) !== norm(text)) return;
           let b = sendBtn;
           if (!b.isConnected || !visible(b)) { refindReply(true); if (R.send && !R.send.hidden) b = R.send.el; }
           const now = !b.isConnected || !visible(b) || isDisabled(b);
@@ -928,11 +1128,11 @@
     function failedInsert(ed, r) {
       S.notice = {cls: 'bad', title: 'Редактор не принял текст', text: r.hint || 'Подробности - в «Диагностике».'};
       S.phase = norm(edRead(ed)) && norm(edRead(ed)) !== norm(S.prev ? S.prev.text : '') ? 'inserted' : 'idle';
-      S.insertedFor = MSG_TIME;
+      S.insertedFor = cur().msgTime;
     }
 
     async function actEdit(force) {
-      if (S.mode !== 'ready' || S.busy || S.phase === 'sending' || S.phase === 'sent') return;
+      if (S.mode !== 'ready' || !cur().draft || S.busy || S.phase === 'sending' || S.phase === 'sent') return;
       S.notice = null;
       const ed = needEditor();
       if (!ed) return;
@@ -956,13 +1156,20 @@
         return;
       }
       S.phase = 'inserted';
-      S.insertedFor = MSG_TIME;
+      S.insertedFor = cur().msgTime;
+      sendEvent('inserted');
       caretToEnd(ed);
       render();
     }
 
     async function actSend(force) {
-      if (S.mode !== 'ready' || S.busy || S.phase === 'sending' || S.phase === 'sent') return;
+      if (S.mode !== 'ready' || !cur().draft || S.busy || S.phase === 'sending' || S.phase === 'sent') return;
+      // В тексте есть места «заполните»: отправить без «Изменить» нельзя (контракт §6.2, has_unfilled).
+      if (cur().draft.unfilled) {
+        S.notice = {cls: 'warn', title: 'В тексте есть места «заполните»', text: 'Нажмите «Изменить», заполните их в поле ответа и отправьте сами.'};
+        render();
+        return;
+      }
       S.notice = null;
       const tok = S.tok;
       const ed = needEditor();
@@ -991,11 +1198,12 @@
       }
       if (!allowed.ok) {
         S.phase = 'inserted';
-        S.insertedFor = MSG_TIME;
+        S.insertedFor = cur().msgTime;
         S.notice = {cls: 'warn', title: 'Отправка выключена для этого обращения',
           text: 'Текст только вставлен. Проверьте и отправьте сами кнопкой Omnidesk.'};
         D.sendRes = hhmmss() + ' · не нажата: ' + allowed.why;
         log('отправка выключена: ' + allowed.why);
+        sendEvent('inserted');
         caretToEnd(ed);
         render();
         return;
@@ -1015,19 +1223,21 @@
         const s = R.send;
         const why = !s ? 'не найдена' : (s.hidden || !visible(s.el) ? 'не появилась' : 'неактивна');
         S.phase = 'inserted';
-        S.insertedFor = MSG_TIME;
+        S.insertedFor = cur().msgTime;
         S.notice = {cls: 'warn', title: 'Кнопка «Отправить» ' + why, text: 'Текст вставлен. Отправьте сами кнопкой Omnidesk.'};
         D.sendRes = hhmmss() + ' · не нажата: ' + (s ? describe(s.el) + ' ' + why + ' за 1,5 с' : 'кнопки нет');
         warn('«Отправить»: штатную кнопку не нажимаю - ' + (s ? describe(s.el) + ' ' + why + ' за 1,5 с после вставки' : 'кнопка не найдена - ' + sendStats()));
+        sendEvent('inserted');
         render();
         return;
       }
       const edNow = liveEditor();
-      if (!edNow || norm(edRead(edNow)) !== norm(DRAFT_TEXT)) {
+      if (!edNow || norm(edRead(edNow)) !== norm(draftText())) {
         S.phase = 'inserted';
         S.notice = {cls: 'warn', title: 'Текст в поле изменился - отправку не нажимаю', text: 'Проверьте поле и отправьте сами.'};
         D.sendRes = hhmmss() + ' · не нажата: текст в поле изменился до нажатия';
         warn('«Отправить»: штатную кнопку не нажимаю - ' + (edNow ? 'текст в поле изменился после вставки' : 'поле ответа пропало после вставки'));
+        sendEvent('inserted');
         render();
         return;
       }
@@ -1040,6 +1250,7 @@
         S.notice = {cls: 'bad', title: 'Нажатие кнопки не удалось', text: e.message};
         D.sendRes = hhmmss() + ' · ошибка click(): ' + e.message;
         warn('«Отправить»: click() по ' + btnDesc + ' выбросил ошибку: ' + e.message);
+        sendEvent('inserted');
         render();
         return;
       }
@@ -1054,7 +1265,7 @@
       }
       if (cleared) {
         D.sendRes += ' · поле очистилось ✓';
-        finishSent(DRAFT_TEXT, 'кнопку «Отправить» в подсказке');
+        finishSent(draftText(), 'кнопку «Отправить» в подсказке', 'panel_button');
       } else {
         D.sendRes += ' · поле не очистилось за 4 с ✗';
         S.phase = 'inserted';
@@ -1065,10 +1276,12 @@
       }
     }
 
-    function finishSent(text, how) {
+    function finishSent(text, how, via) {
+      const base = draftText();
       S.phase = 'sent';
       S.notice = null;
-      S.sent = {time: hhmm(), edit: editLabel(text, DRAFT_TEXT), how};
+      S.sent = {time: hhmm(), edit: editLabel(text, base), how};
+      sendEvent('sent', {edit_percent: editPercent(text, base), sent_via: via});
       log('отправлено через ' + how + ', ' + S.sent.edit + ', ID ответа ' + S.rid);
       render();
       const tok = S.tok;
@@ -1094,6 +1307,7 @@
         + (r.ok ? 'поле вернулось ✓' : 'поле не совпало с прежним ✗') + (r.srcNote ? ' · ' + r.srcNote : '');
       if (r.ok) {
         log('возврат поля: ок');
+        sendEvent('reverted');
         S.phase = 'idle';
         S.prev = null;
         S.notice = null;
@@ -1114,7 +1328,7 @@
       const tok = S.tok;
       setTimeout(() => {
         if (tok !== S.tok || S.phase !== 'inserted') return;
-        if (editorEmptyNow() && norm(text)) finishSent(text, how);
+        if (editorEmptyNow() && norm(text)) finishSent(text, how, 'native_after_insert');
         else log('после нажатия (' + how + ') поле не очистилось за 1,5 с - отправку не засчитываю');
       }, 1500);
     }
@@ -1131,23 +1345,228 @@
       }
     }
 
-    function lev(a, b) {
-      const n = b.length;
-      let prev = [];
-      for (let j = 0; j <= n; j++) prev.push(j);
-      for (let i = 1; i <= a.length; i++) {
-        const row = [i];
-        for (let j = 1; j <= n; j++) {
-          row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    /* ---------- режим сервиса: запросы ----------
+     * Все сетевые вызовы скрипта - только через apiFetch, и только когда задан csai_demo_api.
+     * В журнал идут метод, путь, статус, код ошибки и время; тела запросов и ответов - нет. */
+    function apiFetch(method, path, body, ms) {
+      if (!API.base) return Promise.resolve({ok: false, status: 0, data: null, ms: 0, kind: 'off'});
+      if (typeof window.fetch !== 'function') return Promise.resolve({ok: false, status: 0, data: null, ms: 0, kind: 'nofetch'});
+      const t0 = Date.now();
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      let timer = 0;
+      const timeout = new Promise(res => {
+        timer = setTimeout(() => {
+          try { if (ctrl) ctrl.abort(); } catch (e) { /* не критично */ }
+          res({ok: false, status: 0, data: null, ms: Date.now() - t0, kind: 'timeout'});
+        }, ms);
+      });
+      const call = (async () => {
+        try {
+          const res = await window.fetch(API.base + path, {
+            method, mode: 'cors', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer',
+            headers: body ? {'Content-Type': 'application/json'} : {'Accept': 'application/json'},
+            body: body ? JSON.stringify(body) : undefined, signal: ctrl ? ctrl.signal : undefined,
+          });
+          let data = null;
+          try { data = await res.json(); } catch (e) { data = null; }
+          return {ok: res.ok, status: res.status, data, ms: Date.now() - t0, kind: res.ok ? 'ok' : 'http'};
+        } catch (e) {
+          return {ok: false, status: 0, data: null, ms: Date.now() - t0, kind: 'network'};
         }
-        prev = row;
-      }
-      return prev[n];
+      })();
+      return Promise.race([call, timeout]).then(r => { clearTimeout(timer); return r; });
     }
-    function editLabel(text, base) {
-      const d = lev(norm(text), norm(base));
-      if (d === 0) return 'без правок';
-      return 'правка ' + Math.max(1, Math.round(d / Math.max(base.length, 1) * 100)) + '%';
+    function apiErrShort(r) {
+      if (r.kind === 'timeout') return 'нет ответа за ' + Math.round(r.ms / 1000) + ' с';
+      if (r.kind === 'network') return 'нет связи (сеть, CORS или доступ к локальной сети)';
+      if (r.kind === 'nofetch') return 'в браузере нет fetch';
+      if (r.kind === 'off') return 'режим сервиса выключен';
+      return 'HTTP ' + r.status + (r.data && r.data.code ? ' ' + r.data.code : '');
+    }
+    // Текст для карточки: message сервиса - готовый текст для менеджера (контракт §6.3), без ПДн.
+    function apiErrText(r) {
+      if (r.kind === 'timeout') return 'Сервис не ответил за ' + Math.round(HINT_TIMEOUT_MS / 1000) + ' с.';
+      if (r.kind === 'network') return 'Нет связи с сервисом ' + API.base + '. Подробности - в «Диагностике».';
+      if (r.kind === 'http') return (r.data && r.data.message ? String(r.data.message).slice(0, 200) : 'Ответ ' + r.status + '.') + (r.data && r.data.code ? ' (' + r.data.code + ')' : '');
+      return apiErrShort(r) + '.';
+    }
+    function newEventId() {
+      try { if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID(); } catch (e) { /* ниже запасной путь */ }
+      const b = new Uint8Array(16);
+      try { window.crypto.getRandomValues(b); } catch (e) { for (let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256); }
+      b[6] = (b[6] & 0x0f) | 0x40;
+      b[8] = (b[8] & 0x3f) | 0x80;
+      const x = Array.prototype.map.call(b, v => (v < 16 ? '0' : '') + v.toString(16)).join('');
+      return x.slice(0, 8) + '-' + x.slice(8, 12) + '-' + x.slice(12, 16) + '-' + x.slice(16, 20) + '-' + x.slice(20);
+    }
+    // Номер обращения для сервиса - только числовой CurrentCaseId: номер из адреса вида 803-267443 сервис не знает.
+    function apiCaseNum() {
+      const v = readCaseVar();
+      return v && /^\d+$/.test(v) ? v : null;
+    }
+    const TRIGGER_LABEL = {open: 'открытие обращения', refresh: '«Обновить»', umskul_id_filled: 'появился ID Умскул',
+      topic_changed: 'другая тема', client_appended: 'клиент дописал'};
+
+    async function requestHint(trigger, opts) {
+      opts = opts || {};
+      if (!apiOn() || !S.caseId || stopped) return;
+      const caseNum = apiCaseNum();
+      if (!caseNum) {
+        S.mode = 'error';
+        S.err = {cls: 'warn', title: 'Нет номера обращения', text: 'На странице нет CurrentCaseId - подсказку у сервиса не запрашиваю.'};
+        problem('apicase', 'режим сервиса: нет числового CurrentCaseId - подсказку не запрашиваю');
+        render();
+        return;
+      }
+      let parent = opts.parent || null;
+      if (trigger !== 'open' && !parent) {
+        log('пересборка (' + trigger + ') без прежнего ID ответа - запрашиваю как открытие');
+        trigger = 'open';
+      }
+      const tok = S.tok;
+      const seq = ++S.reqSeq;
+      const body = hintBody(trigger, {parent, topicId: opts.topicId}, readStaff(), VERSION);
+      S.mode = 'loading';
+      S.loadHow = trigger;
+      S.loadTopic = opts.topicTitle || '';
+      S.rebuildHow = opts.how || TRIGGER_LABEL[trigger] || trigger;
+      S.notice = null;
+      S.err = null;
+      S.phase = 'idle';
+      S.prev = null;
+      S.sent = null;
+      S.bad = null;
+      S.badState = '';
+      S.flags = {};
+      S.confirmFor = null;
+      closePop();
+      D.req = hhmmss() + ' · ' + trigger + ' · обращение ' + caseNum + ' · жду ответа…';
+      log('запрос подсказки: ' + trigger + ', обращение ' + caseNum + (parent ? ', прежний ID ответа ' + parent : '') + (opts.topicId ? ', тема ' + opts.topicId : ''));
+      render();
+      const r = await apiFetch('POST', '/v1/panel/cases/' + caseNum + '/hint', body, HINT_TIMEOUT_MS);
+      if (stopped) return;
+      if (tok !== S.tok || seq !== S.reqSeq) {
+        log('ответ сервиса на прежний запрос (' + trigger + ', обращение ' + caseNum + ') пришёл поздно - отброшен');
+        return;
+      }
+      D.req = hhmmss() + ' · ' + trigger + ' · обращение ' + caseNum + ' · ' + (r.ok ? r.status : apiErrShort(r)) + ' · ' + r.ms + ' мс';
+      if (!r.ok || r.status === 202) {
+        S.mode = 'error';
+        S.err = r.status === 202
+          ? {cls: 'warn', title: 'Подсказка ещё готовится', text: 'Нажмите «Обновить» через несколько секунд.'}
+          : {cls: 'bad', title: 'Ошибка сервиса', text: apiErrText(r)};
+        warn('сервис: подсказка не получена (' + trigger + ', обращение ' + caseNum + '): ' + apiErrShort(r) + ', ' + r.ms + ' мс');
+        render();
+        return;
+      }
+      let m;
+      try { m = hintModel(r.data); } catch (e) {
+        S.mode = 'error';
+        S.err = {cls: 'bad', title: 'Ошибка сервиса', text: 'Ответ сервиса не разобран: ' + e.message + '.'};
+        warn('сервис: ответ не разобран (' + trigger + '): ' + e.message);
+        render();
+        return;
+      }
+      applyHint(m, r.ms);
+    }
+    const KIND_MODE = {ready: 'ready', noid: 'noid', human: 'human', nohint: 'nohint', pick: 'pick', failed: 'error', preparing: 'error'};
+    function applyHint(m, ms) {
+      S.hint = m;
+      S.rid = m.rid;
+      S.lastRid = m.rid;
+      S.mode = KIND_MODE[m.kind] || 'nohint';
+      S.idBase = null;
+      if (m.kind === 'failed') {
+        S.err = {cls: 'bad', title: 'Подсказка не собралась', text: (m.failure && m.failure.text) || 'Сбой при сборке подсказки.'};
+      } else if (m.kind === 'preparing') {
+        S.err = {cls: 'warn', title: 'Подсказка ещё готовится', text: 'Нажмите «Обновить» через несколько секунд.'};
+      }
+      log('подсказка от сервиса: ID ответа ' + m.rid + ', режим ' + (m.mode || '-') + ', состояние ' + m.kind
+        + (m.reason ? ', причина ' + m.reason.code : '') + (m.failure ? ', сбой ' + m.failure.code : '')
+        + ', тема ' + (m.topic ? m.topic.id + (m.topic.byManager ? ' (вручную)' : '') : '-')
+        + (m.conf ? ', ' + m.conf.pct + '%' : '') + ', ' + ms + ' мс');
+      if (S.mode === 'noid') {
+        D.idField = 'ещё не проверяли';
+        checkId('ответ сервиса');
+      } else {
+        D.idField = 'не проверяется - сервис не просил ID Умскул';
+      }
+      render();
+      if (S.mode !== 'error') markShown();
+    }
+    // «Показана» - один раз на ID ответа, даже если карточку перерисовали или пересобрали тем же ответом.
+    const SHOWN = new Set();
+    function markShown() {
+      if (!apiOn() || !S.hint || SHOWN.has(S.rid)) return;
+      SHOWN.add(S.rid);
+      sendEvent('shown');
+    }
+    function sendEvent(type, extra) {
+      if (!apiOn() || !S.hint || !S.rid) return Promise.resolve(false);
+      const rid = S.rid;
+      let body;
+      try { body = eventBody(type, extra, newEventId(), new Date().toISOString()); } catch (e) {
+        warn('событие ' + type + ' для ' + rid + ' не собрано: ' + e.message);
+        return Promise.resolve(false);
+      }
+      const path = '/v1/panel/hints/' + encodeURIComponent(rid) + '/events';
+      // Повтор того же event_id сервис не пишет дважды, поэтому при сетевом сбое можно повторить один раз.
+      return (async () => {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          const r = await apiFetch('POST', path, body, EVENT_TIMEOUT_MS);
+          if (r.ok) {
+            D.ev.ok++;
+            D.ev.last = hhmmss() + ' ' + type + ' → ' + rid + ' · ' + r.status + (attempt > 1 ? ' со 2-й попытки' : '');
+            log('событие ' + type + ' → ' + rid + ': ' + r.status + (r.data && r.data.accepted === false ? ', сервис не записал' : '') + (attempt > 1 ? ', со 2-й попытки' : ''));
+            renderDiag(true);
+            return true;
+          }
+          if (r.kind === 'http' || r.kind === 'off' || attempt === 2) {
+            D.ev.fail++;
+            D.ev.last = hhmmss() + ' ' + type + ' → ' + rid + ' · не принято: ' + apiErrShort(r) + ' ✗';
+            warn('событие ' + type + ' → ' + rid + ' не принято: ' + apiErrShort(r));
+            renderDiag(true);
+            return false;
+          }
+        }
+        return false;
+      })();
+    }
+    // Список тем для «Другая тема» - один раз на адрес сервиса.
+    const TOPICS = {base: '', list: null, err: '', loading: false};
+    function loadTopics() {
+      if (!apiOn()) return;
+      if (TOPICS.base !== API.base) Object.assign(TOPICS, {base: API.base, list: null, err: '', loading: false});
+      if (TOPICS.list || TOPICS.loading) return;
+      TOPICS.loading = true;
+      TOPICS.err = '';
+      const base = API.base;
+      apiFetch('GET', '/v1/panel/topics', null, EVENT_TIMEOUT_MS).then(r => {
+        if (base !== API.base) return;
+        TOPICS.loading = false;
+        if (r.ok && r.data && Array.isArray(r.data.topics)) {
+          TOPICS.list = r.data.topics.filter(t => t && t.topic_id).map(t => ({id: String(t.topic_id), title: String(t.title || t.topic_id)}));
+          log('список тем от сервиса: ' + TOPICS.list.length);
+        } else {
+          TOPICS.err = apiErrShort(r);
+          warn('список тем не получен: ' + TOPICS.err);
+        }
+        refreshTopicPop();
+      });
+    }
+    // Пока скрипт вставляет или ждёт штатную отправку, пересборка подменила бы черновик и ID ответа под событием sent.
+    function inFlight() { return S.busy || S.phase === 'sending' || S.phase === 'inserting'; }
+    function chooseTopic(id) {
+      if (!apiOn() || inFlight() || S.mode === 'loading') return;
+      const all = (TOPICS.list || []).concat(cur().topic ? cur().topic.alts : []);
+      const t = all.find(x => x.id === id);
+      log('другая тема: ' + id);
+      requestHint('topic_changed', {parent: S.rid || S.lastRid, topicId: id, topicTitle: t ? t.title : id});
+    }
+    function apiRefresh(how) {
+      if (!apiOn() || inFlight() || S.mode === 'loading') return;
+      const parent = S.rid || S.lastRid;
+      requestHint(parent ? 'refresh' : 'open', {parent, how});
     }
 
     /* ---------- стили ---------- */
@@ -1341,6 +1760,29 @@ button:disabled{cursor:default}
 .fb-done{display:flex;align-items:flex-start;gap:6px;font-size:11.5px;color:#d6d6d6;background:#1b1b1b;border-radius:5px;padding:6px 8px}
 .fb-done>.ico{color:var(--ok);margin-top:1px;width:13px;height:13px;stroke-width:2.2}
 .fb-done span{flex:1}
+.pill.bad{background:var(--bad-bg);color:var(--bad)}
+.plq.info{background:var(--wait-bg);border-color:#3a3a3a;color:#cfcfcf}
+.hc-st .st-rf{margin-left:auto;width:22px;height:22px;border:0;background:none;border-radius:4px;color:#9a9a9a;display:grid;place-items:center;padding:0;flex:none}
+.hc-st .st-rf:hover{background:#303030;color:#dcdcdc}
+.hc-st .st-rf .ico{width:13px;height:13px}
+.tname.tpick{border:0;background:none;font:inherit;font-size:12.5px;font-weight:700;color:#f2f2f2;cursor:pointer;display:inline-flex;align-items:center;gap:2px;
+  border-radius:4px;height:26px}
+.tname.tpick:hover{background:#303030}
+.tname.tpick span{overflow:hidden;text-overflow:ellipsis;border-bottom:1px dotted #6b6b6b}
+.tname.tpick .ico{width:12px;height:12px;color:#9a9a9a}
+.tsub{font-size:11px;color:#8e8e8e;margin:-2px 0 4px}
+.sub.fill{background:transparent;border:1px dashed var(--warn);border-radius:3px;color:var(--warn);font-weight:600}
+.sub.fill:hover,.sub.fill:focus{background:var(--warn-bg)}
+.first{font-size:12px;line-height:1.4;margin:0 0 9px;padding:7px 9px;border-radius:5px;background:var(--accent-soft);color:#d6d8ff}
+.first b{display:block;font-size:10.5px;text-transform:uppercase;letter-spacing:.04em;color:var(--accent);margin-bottom:2px}
+.first ul{margin:0;padding:0 0 0 15px}
+.why.regs{margin-top:5px}
+.why a{color:var(--link);text-decoration:none}
+.why a:hover{text-decoration:underline}
+.pop{max-height:min(60vh,360px);overflow:auto}
+.pop-sep{height:1px;background:#3e3e3e;margin:4px 6px}
+.pop-i:disabled{color:#8e8e8e;cursor:default;background:none}
+.pop.light .pop-sep{background:#e6e6ea}
 `;
     // Светлая тема карточки: тёмная - основная (U1), здесь только то, что отличается.
     const CSS_CARD_LIGHT = `
@@ -1390,6 +1832,15 @@ button:disabled{cursor:default}
 .light .diag dd{color:#333}
 .light .diag ol{color:#666;border-top-color:#e6e6ea}
 .light .demo{background:#f2c65c;color:#141414}
+.light .plq.info{border-color:#dedee4;color:#555}
+.light .hc-st .st-rf{color:#888}
+.light .hc-st .st-rf:hover{background:#f0f0f3;color:#444}
+.light .tname.tpick{color:#222}
+.light .tname.tpick:hover{background:#f0f0f3}
+.light .tname.tpick span{border-bottom-color:#aaa}
+.light .tsub{color:#777}
+.light .sub.fill{color:#8a6100;border-color:#d9a400;background:#fffaf0}
+.light .first{color:#33378f}
 `;
     const CSS_STRIP = `
 :host{margin:0 0 6px}
@@ -1518,7 +1969,11 @@ button:disabled{cursor:default}
 
     function pillData() {
       if (S.mode === 'noid') return ['warn', 'Нет ID Умскул'];
-      if (S.mode === 'rebuilding') return ['wait', 'Готовится'];
+      if (S.mode === 'rebuilding' || S.mode === 'loading') return ['wait', 'Готовится'];
+      if (S.mode === 'human') return ['warn', 'Ответьте сами'];
+      if (S.mode === 'nohint') return ['wait', 'Без подсказки'];
+      if (S.mode === 'pick') return ['warn', 'Выберите тему'];
+      if (S.mode === 'error') return [S.err && S.err.cls === 'warn' ? 'warn' : 'bad', S.err && S.err.cls === 'warn' ? 'Не готова' : 'Ошибка сервиса'];
       if (S.phase === 'sent') return ['ok', 'Отправлено'];
       if (S.phase === 'sending') return ['wait', 'Отправляю…'];
       if (S.phase === 'inserting') return ['wait', 'Вставляю…'];
@@ -1528,11 +1983,21 @@ button:disabled{cursor:default}
     function miniLine() {
       if (S.mode === 'noid') return [h('span', {class: 'k t-warn'}, 'Нет ID Умскул'), ' · нужна почта'];
       if (S.mode === 'rebuilding') return [h('span', {class: 'k t-wait'}, 'Готовится'), ' · ID Умскул найден'];
+      if (S.mode === 'loading') return [h('span', {class: 'k t-wait'}, 'Готовится'), ' · ' + S.rebuildHow];
+      if (S.mode === 'human') return [h('span', {class: 'k t-warn'}, 'Ответьте сами'), cur().topic ? ' · ' + cur().topic.name : ''];
+      if (S.mode === 'nohint') return [h('span', {class: 'k t-wait'}, 'Без подсказки'), cur().topic ? ' · ' + cur().topic.name : ''];
+      if (S.mode === 'pick') return [h('span', {class: 'k t-warn'}, 'Выберите тему сами')];
+      if (S.mode === 'error') return [h('span', {class: 'k t-bad'}, S.err ? S.err.title : 'Ошибка сервиса')];
       if (S.phase === 'sent') return [h('span', {class: 'k t-ok'}, 'Отправлено ' + S.sent.time), ' · ' + S.sent.edit];
       if (S.phase === 'sending') return [h('span', {class: 'k t-wait'}, 'Отправляю…')];
       if (S.phase === 'inserting') return [h('span', {class: 'k t-wait'}, 'Вставляю…')];
       if (S.phase === 'inserted') return [h('span', {class: 'k t-acc'}, 'Вставлено'), ' · правьте в поле ответа'];
-      return [h('span', {class: 'k t-ok'}, 'Готов'), ' · ' + TOPIC.name + ' · ' + CONF_PCT + '%'];
+      return [h('span', {class: 'k t-ok'}, 'Готов'), ' · ' + topicPct()];
+    }
+    // «Ссылка на занятие · 85%» для свёрнутой карточки и полосы.
+    function topicPct() {
+      const m = cur();
+      return [m.topic ? m.topic.name : '', m.conf ? m.conf.pct + '%' : ''].filter(Boolean).join(' · ');
     }
     function fold(key, title, inner, summary) {
       const o = !!S.open[key];
@@ -1547,30 +2012,54 @@ button:disabled{cursor:default}
     }
     function statusRow() {
       const p = pillData();
+      const t = cur().msgTime;
+      // «Обновить» в строке статуса - только в режиме сервиса: пересобрать подсказку (trigger refresh).
+      const rf = apiOn() && S.mode !== 'loading' && S.mode !== 'noid' && !inFlight()
+        ? h('button', {class: 'st-rf', type: 'button', 'data-act': 'refresh', title: 'Обновить подсказку', 'aria-label': 'Обновить подсказку'}, icon('refresh'))
+        : null;
       return h('div', {class: 'hc-st'}, h('span', {class: 'pill ' + p[0]}, h('i'), p[1]),
-        h('span', null, 'на сообщение ' + MSG_TIME));
+        t ? h('span', null, 'на сообщение ' + t) : null, rf);
     }
     function topicLine() {
+      const m = cur();
+      if (!m.topic) return null;
       const o = !!S.open.conf;
-      const list = h('ul', {class: 'clist'}, CONF.map(c => h('li', {class: c[0]},
-        h('span', {class: 'ci'}, icon(c[0] === 'ok' ? 'check' : 'warn')), h('span', null, c[1]))));
+      const conf = m.conf;
+      const list = conf ? h('ul', {class: 'clist'}, conf.steps.map(c => h('li', {class: c[0]},
+        h('span', {class: 'ci'}, icon(c[0] === 'ok' ? 'check' : 'warn')), h('span', null, c[1])))) : null;
+      const title = m.topic.name + (m.topic.sub ? ' · ' + m.topic.sub : '');
+      // В режиме сервиса тема - кнопка меню «Другая тема».
+      const name = apiOn() && S.rid
+        ? h('button', {class: 'tname tpick', type: 'button', 'data-act': 'topic-open', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
+          title: title + ' - выбрать другую тему'}, h('span', null, m.topic.name), icon('chevDown'))
+        : h('span', {class: 'tname', title}, m.topic.name);
       return h('div', {class: 'conf' + (o ? ' open' : ''), 'data-fold': 'conf'},
-        h('div', {class: 'tline'},
-          h('span', {class: 'tname', title: TOPIC.name + ' · ' + TOPIC.sub}, TOPIC.name),
-          h('button', {class: 'tconf', type: 'button', 'data-act': 'fold', 'data-k': 'conf', 'aria-expanded': String(o),
-            title: 'Из чего сложилась уверенность'}, h('span', null, 'уверенность'), h('b', null, CONF_PCT + '%'))),
+        h('div', {class: 'tline'}, name,
+          conf ? h('button', {class: 'tconf', type: 'button', 'data-act': 'fold', 'data-k': 'conf', 'aria-expanded': String(o),
+            title: 'Из чего сложилась уверенность'}, h('span', null, 'уверенность'), h('b', null, conf.pct + '%')) : null),
+        m.topic.byManager ? h('div', {class: 'tsub'}, 'тема выбрана вручную') : null,
         // Неуверенность видна без клика; при раскрытой расшифровке строка прячется, чтобы не дублировать.
-        CONF_PCT < 100 ? h('ul', {class: 'cwarn'}, CONF.filter(c => c[0] === 'warn').map(c => h('li', null, icon('warn'), h('span', null, c[1])))) : null,
-        h('div', {class: 'reveal' + (o ? ' open' : '')}, h('div', {class: 'reveal-in'}, h('div', {class: 'cbd'}, list))));
+        m.warns.length ? h('ul', {class: 'cwarn'}, m.warns.map(w => h('li', null, icon('warn'), h('span', null, w)))) : null,
+        list ? h('div', {class: 'reveal' + (o ? ' open' : '')}, h('div', {class: 'reveal-in'}, h('div', {class: 'cbd'}, list))) : null);
+    }
+    function firstDoBox() {
+      const m = cur();
+      const items = m.firstDo.slice();
+      if (m.handoff && S.mode !== 'human') items.push('Передайте: ' + m.handoff);
+      if (!items.length) return null;
+      return h('div', {class: 'first'}, h('b', null, 'Сначала сделайте'), h('ul', null, items.map(t => h('li', null, t))));
     }
     function draftBox() {
-      const parts = DRAFT.map(p => {
+      const d = cur().draft;
+      if (!d) return null;
+      const parts = d.parts.map(p => {
         if (typeof p === 'string') return p;
-        return h('span', {class: 'sub' + (p.warn ? ' warn' : ''), tabindex: '0', 'data-what': p.what, 'data-src': p.src,
-          'data-note': p.note || null, 'aria-label': p.v + ': ' + p.what + ', ' + p.src + (p.note ? ', ' + p.note : '')}, p.v);
+        return h('span', {class: 'sub' + (p.warn ? ' warn' : '') + (p.fill ? ' fill' : ''), tabindex: '0', 'data-what': p.what, 'data-src': p.src,
+          'data-note': p.note || null, 'aria-label': p.v + ': ' + [p.what, p.src, p.note].filter(Boolean).join(', ')}, p.v);
       });
+      const checks = d.checks.map((c, i) => [i ? ' · ' : '', h('span', {class: c.ok ? 'c-ok' : 't-warn'}, (c.ok ? '✓ ' : '! ') + c.label)]);
       return h('div', {class: 'draft'}, h('div', {class: 'draft-text'}, parts),
-        h('div', {class: 'draft-foot'}, 'Шаблон КС «' + TOPIC.tpl + '» · ', h('span', {class: 'c-ok'}, '✓ ' + TOPIC.check), ' ', ridNode()));
+        h('div', {class: 'draft-foot'}, d.tpl ? 'Шаблон КС «' + d.tpl + '» · ' : '', checks, ' ', ridNode()));
     }
     function ridNode() {
       return h('span', {class: 'rid'}, '· ID ответа ', h('button', {class: 'rid-b', type: 'button', 'data-act': 'copy-rid',
@@ -1585,6 +2074,12 @@ button:disabled{cursor:default}
     function stripLive() {
       return wantStrip() && !!stripHost && stripHost.isConnected;
     }
+    // В тексте места «заполните» (has_unfilled): «Отправить» без «Изменить» недоступна.
+    function sendBlocked() {
+      const d = cur().draft;
+      return !!(d && d.unfilled);
+    }
+    const UNFILLED_TITLE = 'В тексте есть места «заполните» - сначала «Изменить»';
     function actionsRow() {
       if (S.phase === 'confirm') {
         const c = confirmRow(false);
@@ -1600,14 +2095,17 @@ button:disabled{cursor:default}
       const editBtn = h('button', {class: 'btn', type: 'button', 'data-act': 'edit', title: 'Вставить в поле ответа', disabled: sending},
         S.phase === 'inserting' ? h('i', {class: 'spin'}) : icon('pencil'), S.phase === 'inserting' ? 'Вставляю…' : 'Изменить');
       if (wantStrip()) return h('div', {class: 'actions'}, editBtn);
-      const sendBtn = h('button', {class: 'btn primary', type: 'button', 'data-act': 'send', title: 'Отправить клиенту', disabled: sending},
+      const sendBtn = h('button', {class: 'btn primary', type: 'button', 'data-act': 'send',
+        title: sendBlocked() ? UNFILLED_TITLE : 'Отправить клиенту', disabled: sending || sendBlocked()},
         S.phase === 'sending' ? h('i', {class: 'spin'}) : icon('send'), S.phase === 'sending' ? 'Отправляю…' : 'Отправить');
       return h('div', {class: 'actions'}, sendBtn, editBtn);
     }
     function factsFold() {
-      const ok = FACTS.filter(f => !f.w).length, w = FACTS.length - ok;
+      const facts = cur().facts;
+      if (!facts.length) return null;
+      const ok = facts.filter(f => !f.w).length, w = facts.length - ok;
       const summary = ok + ' ' + plural(ok, 'факт', 'факта', 'фактов') + ' ✓' + (w ? ' · ' + w + ' ' + plural(w, 'уточняется', 'уточняются', 'уточняются') : '');
-      const rows = FACTS.map(f => {
+      const rows = facts.map(f => {
         const fl = !!S.flags[f.k];
         const open = f.url ? h('a', {class: 'fopen', href: f.url, target: '_blank', rel: 'noopener noreferrer',
           title: 'Открыть в платформе для сверки', 'aria-label': 'Открыть в платформе - ' + f.l}, '↗') : null;
@@ -1618,20 +2116,30 @@ button:disabled{cursor:default}
       });
       return fold('facts', 'Из платформы', rows, summary);
     }
-    function whyFold(why) {
-      return fold('why', 'Почему так', [h('p', {class: 'why-lead'}, why.lead),
-        h('ul', {class: 'why'}, why.items.map(it => h('li', null, h('b', null, it[0]), ' - ' + it[1])))]);
+    function whyFold(why, regs) {
+      if (!why.lead && !why.items.length && !(regs && regs.length)) return null;
+      const regList = regs && regs.length ? h('ul', {class: 'why regs'}, regs.map(g => h('li', null, h('b', null, 'Регламент'), ' - ',
+        g.url ? h('a', {href: g.url, target: '_blank', rel: 'noopener noreferrer'}, g.title) : g.title, g.section ? ' · ' + g.section : ''))) : null;
+      return fold('why', 'Почему так', [why.lead ? h('p', {class: 'why-lead'}, why.lead) : null,
+        h('ul', {class: 'why'}, why.items.map(it => h('li', null, h('b', null, it[0]), ' - ' + it[1]))), regList]);
+    }
+    function fbDoneText() {
+      if (!apiOn()) return 'Отмечено: ' + S.bad + '. Отзыв ушёл с ID ответа ' + S.rid + ' (в демо - только в консоль).';
+      if (S.badState === 'ok') return 'Отмечено: ' + S.bad + '. Отзыв ушёл в сервис с ID ответа ' + S.rid + '.';
+      if (S.badState === 'fail') return 'Отмечено: ' + S.bad + '. Отзыв в сервис не ушёл - подробности в «Диагностике». ID ответа ' + S.rid + '.';
+      return 'Отмечено: ' + S.bad + '. Отправляю отзыв с ID ответа ' + S.rid + '…';
     }
     function fbFold() {
+      if (!S.rid) return null;
       let inner;
       if (S.bad) {
         inner = h('div', {class: 'fb-done'}, icon('check'),
-          h('span', null, 'Отмечено: ' + S.bad + '. Отзыв ушёл с ID ответа ' + S.rid + ' (в демо - только в консоль).'),
+          h('span', null, fbDoneText()),
           h('button', {class: 'lnk', type: 'button', 'data-act': 'unbad'}, 'Отменить'));
       } else {
         inner = [h('div', {class: 'fb-row'},
           h('button', {class: 'btn sm', type: 'button', 'data-act': 'bad-open', 'aria-haspopup': 'menu', 'aria-expanded': 'false'}, icon('thumb'), 'Плохо', icon('chevDown')),
-          h('span', {class: 'fb-hint'}, 'или ', icon('flag'), ' у строки в «Из платформы» · ID ответа ' + S.rid + ' приложится сам'))];
+          h('span', {class: 'fb-hint'}, cur().facts.length ? ['или ', icon('flag'), ' у строки в «Из платформы» · '] : null, 'ID ответа ' + S.rid + ' приложится сам'))];
       }
       return fold('fb', 'Отзыв', inner, S.bad ? 'отмечено' : '');
     }
@@ -1644,6 +2152,14 @@ button:disabled{cursor:default}
       return miss.length ? 'нет ' + miss.join(', ') : 'всё найдено ✓';
     }
     function modeLabel() {
+      if (apiOn()) {
+        const m = S.hint;
+        const tail = m ? ' · ответ ' + m.rid + ', mode ' + (m.mode || '-') + (m.reason ? ', причина ' + m.reason.code : '') : '';
+        if (S.mode === 'loading') return 'готовится: запрос ' + S.loadHow + (S.loadTopic ? ' (тема «' + S.loadTopic + '»)' : '');
+        if (S.mode === 'noid') return 'Нет ID Умскул (сервис) - жду заполнения поля' + tail;
+        if (S.mode === 'error') return 'ошибка: ' + (S.err ? S.err.title : '-') + tail;
+        return ({ready: 'готов', human: 'ответьте сами', nohint: 'без подсказки', pick: 'выберите тему сами'}[S.mode] || S.mode) + tail;
+      }
       if (S.mode === 'noid') return 'Нет ID Умскул (csai_demo_state=noid) - жду заполнения поля';
       if (S.mode === 'rebuilding') return 'пересборка после «ID Умскул» (' + S.rebuildHow + ')';
       return 'готов' + (D.noidFlag ? ' - ID Умскул найден (' + S.rebuildHow + ')' : '');
@@ -1654,7 +2170,9 @@ button:disabled{cursor:default}
       return [
         ['Версия', VERSION + ' · запущен ' + D.started],
         ['Обращение', D.caseId + (D.caseSrc ? ' (' + D.caseSrc + ')' : '')],
-        ['ID ответа', S.mode === 'ready' ? S.rid : 'нет - подсказка не собрана'],
+        ['ID ответа', apiOn() ? (S.rid || 'нет - ответа сервиса ещё нет') : (S.mode === 'ready' ? S.rid : 'нет - подсказка не собрана')],
+        ['Данные', apiOn() ? 'сервис ' + API.base + ' · staff_id ' + readStaff()
+          : (API.bad ? 'демо: адрес в ' + API_KEY + ' не разобран (нужен вид http://localhost:8000) - сетевых запросов нет' : 'демо, зашиты в скрипт - сетевых запросов нет')],
         ['Вариант', D.layout === '1' ? '1 - кнопки в карточке, без полосы' : '2 - карточка и полоса над полем ответа'],
         ['Состояние', modeLabel()],
         ['Отправка', (allowed.ok ? 'разрешена: ' : 'выключена: ') + allowed.why + ' · список ' + (sl.err ? sl.err : '[' + sl.list.join(', ') + ']')],
@@ -1670,7 +2188,10 @@ button:disabled{cursor:default}
         ['Нажатие', D.sendRes],
         ['Перевставки', D.remounts + (D.lastRemount ? ' · последняя ' + D.lastRemount : '') + (D.pausedUntil > Date.now() ? ' · пауза' : '')],
         ['CSP', D.csp.length ? D.csp.slice(-3).join('; ') : 'нарушений не было'],
-      ];
+      ].concat(apiOn() ? [
+        ['Запрос', D.req],
+        ['События', 'принято ' + D.ev.ok + ', не принято ' + D.ev.fail + ' · последнее ' + D.ev.last],
+      ] : []);
     }
     function diagText() {
       return ['[csai-demo] диагностика ' + hhmmss()].concat(diagRows().map(r => r[0] + ': ' + r[1]))
@@ -1711,9 +2232,43 @@ button:disabled{cursor:default}
       if (S.mode === 'noid') {
         const refresh = h('button', {class: 'btn xs', type: 'button', 'data-act': 'refresh', title: 'Проверить поле «ID Умскул» сейчас'},
           icon('refresh'), 'Обновить');
-        out.push(plaque('warn', 'idcard', 'Нет ID Умскул - заполните почту в карточке клиента, подсказка обновится сама', '', refresh));
+        const m = cur();
+        const title = apiOn() && m.reason && m.reason.text ? m.reason.text : 'Нет ID Умскул - заполните почту в карточке клиента, подсказка обновится сама';
+        out.push(plaque('warn', 'idcard', title, '', refresh));
         if (S.notice) out.push(plaque(S.notice.cls, S.notice.cls === 'bad' ? 'stop' : 'warn', S.notice.title, S.notice.text));
-        out.push(h('p', {class: 'topic-only'}, 'Тема: ', h('b', null, TOPIC.name)), whyFold(WHY_NOID), fbFold(), diagFold());
+        out.push(m.topic ? h('p', {class: 'topic-only'}, 'Тема: ', h('b', null, m.topic.name)) : null, firstDoBox(), whyFold(m.why, m.regs), fbFold(), diagFold());
+        return out;
+      }
+      if (S.mode === 'loading') {
+        const how = {open: 'Собираю подсказку', refresh: 'Обновляю подсказку', umskul_id_filled: 'В карточке появился ID Умскул - собираю подсказку',
+          topic_changed: 'Пересобираю по теме «' + S.loadTopic + '»'}[S.loadHow] || 'Собираю подсказку';
+        out.push(h('div', {class: 'stages'}, h('span', {class: 'st run'}, h('i', {class: 'spin'}), how)),
+          h('div', {class: 'skel', 'aria-hidden': 'true'}, h('i'), h('i'), h('i'), h('i')),
+          h('div', {class: 'hint-sm'}, 'Жду ответа сервиса, не дольше ' + Math.round(HINT_TIMEOUT_MS / 1000) + ' с'),
+          diagFold());
+        return out;
+      }
+      if (S.mode === 'error') {
+        const e = S.err || {cls: 'bad', title: 'Ошибка сервиса', text: ''};
+        const refresh = h('button', {class: 'btn xs', type: 'button', 'data-act': 'refresh', title: 'Запросить подсказку ещё раз'}, icon('refresh'), 'Обновить');
+        out.push(plaque(e.cls, 'stop', e.title, e.text, refresh), diagFold());
+        return out;
+      }
+      if (S.mode === 'human' || S.mode === 'nohint' || S.mode === 'pick') {
+        const m = cur();
+        const rtext = m.reason ? m.reason.text : '';
+        if (S.mode === 'human') {
+          const parts = [rtext && rtext !== 'Ответьте сами' ? rtext : '', m.handoff ? 'Передайте: ' + m.handoff : ''].filter(Boolean);
+          out.push(plaque('warn', 'stop', 'Ответьте сами', parts.join('. ') || 'Подсказки с текстом для этой темы нет.'));
+        } else if (S.mode === 'pick') {
+          const pickBtn = h('button', {class: 'btn xs', type: 'button', 'data-act': 'topic-open', 'aria-haspopup': 'menu', 'aria-expanded': 'false'},
+            'Выбрать тему', icon('chevDown'));
+          out.push(plaque('warn', 'warn', 'Выберите тему сами', rtext, pickBtn));
+        } else {
+          out.push(plaque('info', 'stop', 'Без подсказки', rtext || 'Для этого обращения текста подсказки нет.'));
+        }
+        if (S.notice) out.push(plaque(S.notice.cls, S.notice.cls === 'bad' ? 'stop' : 'warn', S.notice.title, S.notice.text));
+        out.push(topicLine(), firstDoBox(), factsFold(), whyFold(m.why, m.regs), fbFold(), diagFold());
         return out;
       }
       if (S.mode === 'rebuilding') {
@@ -1725,13 +2280,13 @@ button:disabled{cursor:default}
       }
       if (S.phase === 'sent') {
         out.push(h('div', {class: 'sent-line'}, icon('check'), h('b', null, 'Отправлено ' + S.sent.time), h('span', null, '· ' + S.sent.edit)));
-        out.push(h('div', {class: 'draft sent'}, h('div', {class: 'draft-text'}, DRAFT_TEXT),
-          h('div', {class: 'draft-foot'}, 'Ушло через ' + S.sent.how + ' · демо ', ridNode())));
-        out.push(factsFold(), whyFold(WHY), fbFold(), diagFold());
+        out.push(h('div', {class: 'draft sent'}, h('div', {class: 'draft-text'}, draftText()),
+          h('div', {class: 'draft-foot'}, 'Ушло через ' + S.sent.how + (apiOn() ? ' ' : ' · демо '), ridNode())));
+        out.push(factsFold(), whyFold(cur().why, cur().regs), fbFold(), diagFold());
         return out;
       }
       if (S.notice) out.push(plaque(S.notice.cls, S.notice.cls === 'bad' ? 'stop' : 'warn', S.notice.title, S.notice.text));
-      out.push(topicLine(), draftBox(), actionsRow(), factsFold(), whyFold(WHY), fbFold(), diagFold());
+      out.push(topicLine(), firstDoBox(), draftBox(), actionsRow(), factsFold(), whyFold(cur().why, cur().regs), fbFold(), diagFold());
       return out;
     }
 
@@ -1776,7 +2331,7 @@ button:disabled{cursor:default}
       cardEls.tip.classList.remove('open');
       cardEls.tipFor = null;
     }
-    function openPop(anchor, kids) {
+    function openPop(anchor, kids, kind) {
       const e = cardEls;
       if (!e) return;
       if (e.popAnchor === anchor) { closePop(); return; }
@@ -1784,7 +2339,12 @@ button:disabled{cursor:default}
       setKids(e.pop, kids);
       e.pop.classList.add('open');
       e.popAnchor = anchor;
+      e.popKind = kind || '';
       anchor.setAttribute('aria-expanded', 'true');
+      placePop(anchor);
+    }
+    function placePop(anchor) {
+      const e = cardEls;
       const r = anchor.getBoundingClientRect();
       const pw = e.pop.offsetWidth, ph = e.pop.offsetHeight;
       const left = Math.max(8, Math.min(r.left, window.innerWidth - pw - 8));
@@ -1799,6 +2359,35 @@ button:disabled{cursor:default}
       e.pop.classList.remove('open');
       if (e.popAnchor.isConnected) e.popAnchor.setAttribute('aria-expanded', 'false');
       e.popAnchor = null;
+      e.popKind = '';
+    }
+    // Меню «Другая тема»: сверху альтернативы из ответа, ниже полный список из GET /v1/panel/topics.
+    function topicItem(t) {
+      return h('button', {class: 'pop-i', type: 'button', role: 'menuitem', 'data-act': 'topic', 'data-k': t.id}, t.title);
+    }
+    function topicPopKids() {
+      const m = cur();
+      const curId = m.topic ? m.topic.id : '';
+      const alts = m.topic ? m.topic.alts.filter(t => t.id !== curId) : [];
+      const seen = alts.map(t => t.id).concat([curId]);
+      const rest = (TOPICS.list || []).filter(t => seen.indexOf(t.id) < 0);
+      let tail;
+      if (TOPICS.list) tail = rest.map(topicItem);
+      else if (TOPICS.err) tail = h('button', {class: 'pop-i', type: 'button', disabled: true}, 'Список тем не загрузился: ' + TOPICS.err);
+      else tail = h('button', {class: 'pop-i', type: 'button', disabled: true}, 'Загружаю список тем…');
+      return [h('div', {class: 'pop-t'}, m.topic ? 'Другая тема' : 'Выберите тему'), alts.map(topicItem),
+        alts.length && (rest.length || !TOPICS.list) ? h('div', {class: 'pop-sep'}) : null, tail];
+    }
+    function openTopicPop(anchor) {
+      if (!apiOn() || !S.rid || inFlight() || S.mode === 'loading') return;
+      loadTopics();
+      openPop(anchor, topicPopKids(), 'topic');
+    }
+    function refreshTopicPop() {
+      const e = cardEls;
+      if (!e || !e.popAnchor || e.popKind !== 'topic' || !e.popAnchor.isConnected) return;
+      setKids(e.pop, topicPopKids());
+      placePop(e.popAnchor);
     }
     // Клик мимо меню, прокрутка, Esc - закрыть меню и подсказку.
     function onOutside(e) {
@@ -1827,7 +2416,8 @@ button:disabled{cursor:default}
       e.tip.classList.toggle('light', light);
       e.pop.classList.toggle('light', light);
       setKids(e.full, [icon('spark'), h('div', {class: 'hc-tt'}, h('b', null, 'Подсказка ответа'), h('small', null, 'текст КС · данные платформы')),
-        h('span', {class: 'demo', title: 'Демо на тестовых данных'}, 'демо')]);
+        apiOn() ? h('span', {class: 'demo', title: 'Демо: данные из сервиса ' + API.base}, 'сервис')
+          : h('span', {class: 'demo', title: 'Демо на тестовых данных'}, 'демо')]);
       setKids(e.mini, [icon('spark'), h('span', {class: 'mini-t'}, miniLine())]);
       e.tg.setAttribute('aria-expanded', String(!S.collapsed));
       e.tg.setAttribute('aria-label', S.collapsed ? 'Развернуть подсказку' : 'Свернуть подсказку');
@@ -1835,6 +2425,10 @@ button:disabled{cursor:default}
       morph(e.body, () => setKids(e.body, bodyNodes()));
     }
 
+    function stripSendBtn() {
+      return h('button', {class: 'btn xs primary', type: 'button', 'data-act': 'send', title: sendBlocked() ? UNFILLED_TITLE : 'Отправить клиенту',
+        disabled: sendBlocked()}, icon('send'), 'Отправить');
+    }
     function renderStrip() {
       if (!stripWrap) return;
       let cls, kids;
@@ -1845,6 +2439,20 @@ button:disabled{cursor:default}
       } else if (S.mode === 'rebuilding') {
         cls = 'wait';
         kids = [h('i', {class: 'spin'}), h('b', null, 'Подсказка готовится'), h('span', {class: 'dim'}, '· ID Умскул найден')];
+      } else if (S.mode === 'loading') {
+        cls = 'wait';
+        kids = [h('i', {class: 'spin'}), h('b', null, 'Подсказка готовится'), h('span', {class: 'dim'}, '· ' + S.rebuildHow)];
+      } else if (S.mode === 'error') {
+        const e = S.err || {cls: 'bad', title: 'Ошибка сервиса', text: ''};
+        cls = e.cls === 'warn' ? 'warn' : 'bad';
+        kids = [icon('stop'), h('b', null, e.title), h('span', {class: 'dim'}, e.text ? '· ' + e.text : ''), h('span', {class: 'sp'}),
+          h('button', {class: 'btn xs', type: 'button', 'data-act': 'refresh', title: 'Запросить подсказку ещё раз'}, icon('refresh'), 'Обновить')];
+      } else if (S.mode === 'human' || S.mode === 'nohint' || S.mode === 'pick') {
+        const m = cur();
+        const title = {human: 'Ответьте сами', nohint: 'Без подсказки', pick: 'Выберите тему сами'}[S.mode];
+        const dim = S.mode === 'pick' ? 'выберите тему в карточке справа' : (m.topic ? m.topic.name : '');
+        cls = S.mode === 'nohint' ? 'wait' : 'warn';
+        kids = [icon(S.mode === 'pick' ? 'warn' : 'stop'), h('b', null, title), h('span', {class: 'dim'}, dim ? '· ' + dim : '')];
       } else if (S.phase === 'sent') {
         cls = 'ok';
         kids = [icon('check'), h('b', null, 'Отправлено ' + S.sent.time), h('span', {class: 'dim'}, '· ' + S.sent.edit)];
@@ -1860,17 +2468,18 @@ button:disabled{cursor:default}
         kids = [icon('warn'), h('b', null, S.notice.title), h('span', {class: 'dim'}, S.notice.text ? '· ' + S.notice.text : ''), h('span', {class: 'sp'}), undo()];
       } else if (S.phase === 'inserted') {
         cls = 'guard';
-        kids = [icon('pencil'), h('span', null, 'Вставлен черновик к сообщению ', h('b', null, S.insertedFor || MSG_TIME)), h('span', {class: 'sp'}), undo()];
+        const t = S.insertedFor || cur().msgTime;
+        kids = [icon('pencil'), h('span', null, 'Вставлен черновик', t ? [' к сообщению ', h('b', null, t)] : null), h('span', {class: 'sp'}), undo()];
       } else if (S.notice) {
         cls = S.notice.cls === 'bad' ? 'bad' : 'warn';
         kids = [icon('stop'), h('b', null, S.notice.title), h('span', {class: 'dim'}, S.notice.text ? '· ' + S.notice.text : ''), h('span', {class: 'sp'}),
-          h('button', {class: 'btn xs primary', type: 'button', 'data-act': 'send', title: 'Отправить клиенту'}, icon('send'), 'Отправить'),
+          stripSendBtn(),
           h('button', {class: 'btn xs', type: 'button', 'data-act': 'edit', title: 'Вставить в поле ответа'}, icon('pencil'), 'Изменить')];
       } else {
         cls = 'ready';
-        kids = [icon('spark'), h('b', null, 'Подсказка готова'), h('span', {class: 'dim'}, '· ' + TOPIC.name + ' · ' + CONF_PCT + '%'),
+        kids = [icon('spark'), h('b', null, 'Подсказка готова'), h('span', {class: 'dim'}, '· ' + topicPct()),
           h('span', {class: 'sp'}),
-          h('button', {class: 'btn xs primary', type: 'button', 'data-act': 'send', title: 'Отправить клиенту'}, icon('send'), 'Отправить'),
+          stripSendBtn(),
           h('button', {class: 'btn xs', type: 'button', 'data-act': 'edit', title: 'Вставить в поле ответа'}, icon('pencil'), 'Изменить')];
       }
       M.stripLight = pageIsLight(M.stripParent);
@@ -1959,6 +2568,21 @@ button:disabled{cursor:default}
         render();
       }
     }
+    function actBad(label) {
+      S.bad = label;
+      log('отзыв «Плохо»: ' + label + ', ID ответа ' + S.rid);
+      if (apiOn()) {
+        S.badState = 'sending';
+        const tok = S.tok, rid = S.rid;
+        S.badSend = sendEvent('bad', {reason: BAD_REASON[label]});
+        S.badSend.then(ok => {
+          if (tok !== S.tok || S.rid !== rid || S.bad !== label) return;
+          S.badState = ok ? 'ok' : 'fail';
+          render();
+        });
+      }
+      render();
+    }
     function onUiClick(e) {
       const t = e.target && e.target.closest ? e.target.closest('[data-act]') : null;
       if (!t || t.disabled) return;
@@ -1974,12 +2598,29 @@ button:disabled{cursor:default}
           case 'confirm-yes': if (S.confirmFor === 'send') actSend(true).catch(onSendError); else actEdit(true).catch(onSendError); break;
           case 'confirm-no': S.phase = 'idle'; S.confirmFor = null; render(); break;
           case 'undo': actUndo().catch(onSendError); break;
-          case 'flag': S.flags[k] = !S.flags[k]; log('флажок «неверный факт»: ' + k + (S.flags[k] ? ' вкл' : ' выкл')); render(); break;
+          case 'flag':
+            S.flags[k] = !S.flags[k];
+            log('флажок «неверный факт»: ' + k + (S.flags[k] ? ' вкл' : ' выкл'));
+            sendEvent('fact_flagged', {fact_key: k, flagged: !!S.flags[k]});
+            render();
+            break;
           case 'bad-open': openPop(t, [h('div', {class: 'pop-t'}, 'Что не так'),
             BAD.map(b => h('button', {class: 'pop-i', type: 'button', role: 'menuitem', 'data-act': 'bad', 'data-k': b}, b.charAt(0).toUpperCase() + b.slice(1)))]); break;
-          case 'bad': closePop(); S.bad = k; log('отзыв «Плохо»: ' + k + ', ID ответа ' + S.rid); render(); break;
+          case 'bad': closePop(); actBad(k); break;
           case 'copy-rid': copyRid(t); break;
-          case 'unbad': S.bad = null; render(); break;
+          case 'unbad':
+            if (S.bad) {
+              // «Отменить» сразу после «Плохо»: отмена уходит после отзыва, иначе сервис может получить их наоборот.
+              const rid = S.rid;
+              (S.badSend || Promise.resolve()).then(() => { if (S.rid === rid) sendEvent('bad_cancelled'); });
+            }
+            S.badSend = null;
+            S.bad = null;
+            S.badState = '';
+            render();
+            break;
+          case 'topic-open': openTopicPop(t); break;
+          case 'topic': closePop(); chooseTopic(k); break;
           case 'refind': R.findAt = 0; refindReply(true); ensureAll(true, true); log('поиск заново по кнопке'); render(); break;
           case 'copy': copyDiag(); break;
           default: break;
@@ -2056,8 +2697,13 @@ button:disabled{cursor:default}
       }
       renderDiag(true);
     }
-    function rebuild(how) {
+    // trigger - для режима сервиса: umskul_id_filled, если в поле появилось значение; refresh, если поле не нашли.
+    function rebuild(how, trigger) {
       if (S.mode !== 'noid') return;
+      if (apiOn()) {
+        requestHint(trigger || 'umskul_id_filled', {parent: S.rid || S.lastRid, how: how === 'кнопка «Обновить»' ? '«Обновить»' : 'ID Умскул найден (' + how + ')'});
+        return;
+      }
       const tok = S.tok;
       S.mode = 'rebuilding';
       S.rebuildHow = how;
@@ -2073,11 +2719,14 @@ button:disabled{cursor:default}
       }, RM ? 0 : REBUILD_MS);
     }
     function actRefresh() {
-      if (S.mode !== 'noid') return;
+      if (S.mode !== 'noid') {
+        if (apiOn()) apiRefresh('«Обновить»');
+        return;
+      }
       const f = findIdField();
       if (!f) {
         warn('«Обновить»: поле «ID Умскул» не найдено - пересобираю подсказку без проверки поля');
-        rebuild('кнопка «Обновить»');
+        rebuild('кнопка «Обновить»', 'refresh');
         return;
       }
       if (readIdValue(f)) {
@@ -2095,6 +2744,11 @@ button:disabled{cursor:default}
       log('подсказка показана: тема «' + TOPIC.name + '», ' + CONF_PCT + '%, ID ответа ' + S.rid);
     }
     function startMode() {
+      if (apiOn()) {
+        D.idField = 'не проверяется - ждём ответ сервиса';
+        requestHint('open');
+        return;
+      }
       S.mode = noidWanted() ? 'noid' : 'ready';
       D.idField = S.mode === 'noid' ? 'ещё не проверяли' : 'не проверяется - нет csai_demo_state=noid';
       if (S.mode !== 'noid') { announce(); return; }
@@ -2253,6 +2907,11 @@ button:disabled{cursor:default}
       render();
     }
 
+    function noteApi() {
+      if (API.base) log('режим сервиса: ' + API.base + ', staff_id ' + readStaff() + ' - карточка и события через сервис');
+      else if (API.bad) warn(API_KEY + ' не разобран (нужен вид http://localhost:8000, без пути) - демо-данные, сетевых запросов нет');
+      else log('режим сервиса выключен - демо-данные, сетевых запросов нет');
+    }
     let pollTimer = 0;
     function tick() {
       if (stopped) return;
@@ -2265,10 +2924,19 @@ button:disabled{cursor:default}
         ensureAll(true, true);
         render();
       }
+      const api = readApi();
+      if (api.base !== API.base || api.bad !== API.bad) {
+        API = api;
+        noteApi();
+        if (S.caseId) { const c = readCase(); S.caseId = null; onCase(c); }
+      }
       if (noidWanted() !== D.noidFlag) {
         D.noidFlag = noidWanted();
-        log('режим «Нет ID Умскул» ' + (D.noidFlag ? 'включён' : 'выключен') + ' - состояние обращения сброшено');
-        if (S.caseId) { const c = readCase(); S.caseId = null; onCase(c); }
+        // В режиме сервиса «Нет ID Умскул» решает сервис, флаг csai_demo_state не действует.
+        if (!apiOn()) {
+          log('режим «Нет ID Умскул» ' + (D.noidFlag ? 'включён' : 'выключен') + ' - состояние обращения сброшено');
+          if (S.caseId) { const c = readCase(); S.caseId = null; onCase(c); }
+        }
       }
       onCase(readCase());
       ensureAll(true, false);
@@ -2329,6 +2997,7 @@ button:disabled{cursor:default}
       D.layout = readLayout();
       D.noidFlag = noidWanted();
       log('запущен, версия ' + VERSION + ', вариант ' + D.layout);
+      if (API.base || API.bad) noteApi();
       document.addEventListener('click', onDocClick, true);
       document.addEventListener('keydown', onDocKey, true);
       document.addEventListener('pointerdown', onOutside, true);
