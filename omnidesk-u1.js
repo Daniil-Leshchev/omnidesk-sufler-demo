@@ -790,8 +790,8 @@ try {
  *     (POST {адрес}/v1/panel/cases/{CurrentCaseId}/hint), туда же уходят события и отзывы
  *     (POST {адрес}/v1/panel/hints/{request_id}/events), список тем - GET {адрес}/v1/panel/topics.
  *     Сетевые запросы есть только в этом режиме и только по адресу из флага. В сервис уходят номер
- *     обращения, staff_id, триггер, ID ответа, выбранная тема, тип события, процент правки и причина
- *     «Плохо»; тексты поля ответа, переписки и значение «ID Умскул» не уходят.
+ *     обращения, staff_id, триггер, ID ответа, выбранная тема, выбранное занятие, тип события, процент правки
+ *     и причина «Плохо»; тексты поля ответа, переписки и значение «ID Умскул» не уходят.
  * Со страницы читается только: переменная CurrentCaseId, разметка (где правая колонка, поле ответа
  * и кнопка «Отправить», по тегам, id, классам и подписям кнопок), содержимое поля ответа - чтобы
  * спросить «Заменить?» и «Вернуть как было», и в состоянии «Нет ID Умскул» - пусто ли поле «ID Умскул»
@@ -802,7 +802,7 @@ try {
  *   csai_demo_send_cases = '[123,456]' - CurrentCaseId, где «Отправить» нажимает штатную кнопку;
  *   csai_demo_state = 'noid'           - (только демо) начать с «Нет ID Умскул» и ждать, когда заполнят поле «ID Умскул»;
  *   csai_demo_api = 'http://localhost:8000' - режим сервиса: адрес one-support-assistant, без «/» в конце;
- *   csai_demo_staff_id = '77'          - staff_id для сервиса (целое > 0), по умолчанию 1.
+ *   csai_demo_staff_id = '77'          - staff_id для сервиса, только если на странице нет CurrentStaffId (целое > 0), по умолчанию 1.
  */
 (function () {
   'use strict';
@@ -823,7 +823,7 @@ try {
   }
 
   function start() {
-    const VERSION = '2026-11-20.1';
+    const VERSION = '2026-12-07.1';
     const LAYOUT_KEY = 'csai_demo_layout';
     const SEND_KEY = 'csai_demo_send_cases';
     const STATE_KEY = 'csai_demo_state';
@@ -985,11 +985,14 @@ try {
           steps: arr(c.steps).filter(s => s && s.label).map(s => [s.status === 'warn' ? 'warn' : 'ok', str(s.label)])} : null,
         // Строки «!» под темой - только warnings[] (контракт §6.2), не пункты уверенности.
         warns: arr(r.warnings).map(w => str(w && w.text)).filter(Boolean),
+        // Занятия на выбор: после пересборки по выбору менеджера сервис отдаёт пустой список, поэтому панель помнит его сама.
+        cands: arr(r.candidates).filter(c => c && Number.isInteger(c.lesson_id) && c.lesson_id > 0)
+          .map(c => ({id: c.lesson_id, label: str(c.label) || str(c.subject) || ('занятие ' + c.lesson_id)})),
         firstDo: arr(r.first_do).map(str).filter(Boolean),
         facts: arr(r.facts).filter(f => f && f.key).map(f => {
           const st = str(f.status) || 'found';
           const note = st !== 'found' ? FACT_STATUS[st] || st : '';
-          return {k: str(f.key), l: str(f.label) || str(f.key), v: f.value !== null && f.value !== undefined ? str(f.value) : (note || 'нет данных'),
+          return {k: str(f.key), l: str(f.label) || str(f.key), v: f.value !== null && f.value !== undefined ? str(f.value) : (str(f.empty_reason) || note || 'нет данных'),
             m: [srcLine(f.source, f.as_of), f.value !== null && f.value !== undefined ? note : ''].filter(Boolean).join(' · '),
             w: st !== 'found', url: safeUrl(f.url)};
         }),
@@ -1006,8 +1009,15 @@ try {
       if (TRIGGERS.indexOf(trigger) < 0) throw new Error('неизвестный trigger ' + trigger);
       const o = opts || {};
       if (trigger !== 'open' && !o.parent) throw new Error('trigger ' + trigger + ' без parent_request_id');
-      return {staff_id: staffId, trigger, topic_override: o.topicId ? {topic_id: String(o.topicId), scenario_id: null} : null,
+      const body = {staff_id: staffId, trigger, topic_override: o.topicId ? {topic_id: String(o.topicId), scenario_id: null} : null,
         parent_request_id: trigger === 'open' ? null : String(o.parent), panel_version: version};
+      // lesson_choice - только вместе с parent_request_id: по нему сервис берёт тему прошлой подсказки.
+      if (o.lessonId !== undefined && o.lessonId !== null) {
+        if (!(Number.isInteger(o.lessonId) && o.lessonId > 0)) throw new Error('lesson_choice: lesson_id не целое > 0');
+        if (trigger === 'open' || !o.parent) throw new Error('lesson_choice без parent_request_id');
+        body.lesson_choice = {lesson_id: o.lessonId};
+      }
+      return body;
     }
     const SENT_VIA = ['panel_button', 'native_after_insert'];
     // Тело POST .../events: только поля своего типа (лишние - 422).
@@ -1045,11 +1055,11 @@ try {
       topic: {id: 'demo', name: TOPIC.name, sub: TOPIC.sub, byManager: false, alts: []},
       conf: {pct: CONF_PCT, steps: CONF.map(c => [c[0], c[1]])},
       warns: CONF_PCT < 100 ? CONF.filter(c => c[0] === 'warn').map(c => c[1]) : [],
-      firstDo: [], facts: FACTS, regs: [], handoff: '', why: WHY, msgTime: MSG_TIME, fromCache: false, stale: false,
+      firstDo: [], facts: FACTS, regs: [], handoff: '', why: WHY, msgTime: MSG_TIME, fromCache: false, stale: false, cands: [],
     };
     const DEMO_NOID = Object.assign({}, DEMO_MODEL, {why: WHY_NOID});
     const EMPTY_MODEL = {rid: '', kind: 'nohint', mode: '', reason: null, failure: null, draft: null, topic: null, conf: null,
-      warns: [], firstDo: [], facts: [], regs: [], handoff: '', why: {lead: '', items: []}, msgTime: '', fromCache: false, stale: false};
+      warns: [], firstDo: [], facts: [], regs: [], handoff: '', why: {lead: '', items: []}, msgTime: '', fromCache: false, stale: false, cands: []};
 
     /* ---------- режим сервиса: адрес и staff_id ---------- */
     function readApi() {
@@ -1061,6 +1071,8 @@ try {
     let API = readApi();
     function apiOn() { return !!API.base; }
     function readStaff() {
+      const own = Number(staffId());
+      if (Number.isInteger(own) && own > 0) return own;
       const raw = String(lsGet(STAFF_KEY) || '').trim();
       const n = Number(raw);
       return raw && Number.isInteger(n) && n > 0 ? n : 1;
@@ -1075,12 +1087,14 @@ try {
         open: Object.assign({}, OPEN_DEFAULT, {diag: !!keepDiag}),
         // ready | noid | rebuilding (демо); в режиме сервиса ещё loading | human | nohint | pick | error
         mode: 'ready',
-        idBase: null, rebuildHow: '', clickedAt: 0, busy: false, rid: apiOn() ? '' : FIRST_RID, ridShown: '',
+        idBase: null, rebuildHow: '', builtAt: '', clickedAt: 0, busy: false, rid: apiOn() ? '' : FIRST_RID, ridShown: '',
         phase: 'idle', // idle | confirm | inserting | inserted | sending | sent
         confirmFor: null, notice: null, prev: null, insertedFor: null,
         sent: null, bad: null, badState: '', badSend: null, flags: {}, tok: 0,
         // режим сервиса: модель карточки из ответа, последний полученный ID ответа, номер запроса, ошибка
         hint: null, lastRid: '', reqSeq: 0, loadHow: '', loadTopic: '', err: null,
+        // занятия на выбор: список, запомненный панелью, и занятие, выбранное менеджером (сервис свой выбор не помечает)
+        lessonOpts: [], lessonPicked: null,
       };
     }
     // Модель карточки: ответ сервиса или зашитые демо-данные.
@@ -2201,7 +2215,9 @@ try {
       }
       const tok = S.tok;
       const seq = ++S.reqSeq;
-      const body = hintBody(trigger, {parent, topicId: opts.topicId}, readStaff(), VERSION);
+      const body = hintBody(trigger, {parent, topicId: opts.topicId, lessonId: opts.lessonId}, readStaff(), VERSION);
+      // Список занятий помнит панель: при выборе он остаётся, при любой другой пересборке - сбрасывается.
+      if (!opts.lessonId) { S.lessonOpts = []; S.lessonPicked = null; }
       S.mode = 'loading';
       S.loadHow = trigger;
       S.loadTopic = opts.topicTitle || '';
@@ -2226,6 +2242,11 @@ try {
         return;
       }
       D.req = hhmmss() + ' · ' + trigger + ' · обращение ' + caseNum + ' · ' + (r.ok ? r.status : apiErrShort(r)) + ' · ' + r.ms + ' мс';
+      if (r.status === 403 && r.data && r.data.code === 'panel.not_allowed') {
+        log('сервис: панель недоступна для этого сотрудника (panel.not_allowed) - блоки скрыты');
+        teardown('нет доступа к подсказкам');
+        return;
+      }
       if (!r.ok || r.status === 202) {
         S.mode = 'error';
         S.err = r.status === 202
@@ -2248,10 +2269,15 @@ try {
     const KIND_MODE = {ready: 'ready', noid: 'noid', human: 'human', nohint: 'nohint', pick: 'pick', failed: 'error', preparing: 'error'};
     function applyHint(m, ms) {
       S.hint = m;
+      S.builtAt = hhmmss();
       S.rid = m.rid;
       S.lastRid = m.rid;
       S.mode = KIND_MODE[m.kind] || 'nohint';
       S.idBase = null;
+      // После пересборки по выбору менеджера сервис отдаёт пустой candidates: список остаётся прежним, выбор - закреплён.
+      // S.lessonPicked непустой только у запроса с lesson_choice: у остальных его обнулил requestHint.
+      if (m.cands.length > 0) S.lessonOpts = m.cands;
+      else if (!S.lessonPicked) S.lessonOpts = [];
       if (m.kind === 'failed') {
         S.err = {cls: 'bad', title: 'Подсказка не собралась', text: (m.failure && m.failure.text) || 'Сбой при сборке подсказки.'};
       } else if (m.kind === 'preparing') {
@@ -2338,6 +2364,14 @@ try {
       const t = all.find(x => x.id === id);
       log('другая тема: ' + id);
       requestHint('topic_changed', {parent: S.rid || S.lastRid, topicId: id, topicTitle: t ? t.title : id});
+    }
+    // Выбор занятия кнопкой: пересборка по тому же ID ответа, модель второй раз не зовётся.
+    function chooseLesson(id) {
+      if (!apiOn() || inFlight() || S.mode === 'loading') return;
+      if (!S.lessonOpts.some(x => x.id === id)) return;
+      S.lessonPicked = id;
+      log('занятие выбрано: ' + id);
+      requestHint('refresh', {parent: S.rid || S.lastRid, lessonId: id, how: 'Пересобираю по выбранному занятию'});
     }
     function apiRefresh(how) {
       if (!apiOn() || inFlight() || S.mode === 'loading') return;
@@ -2429,7 +2463,7 @@ button:disabled{cursor:default}
 .collapsed .hc-tg{transform:rotate(180deg)}
 .hc-body{padding:0 10px 4px}
 .hc-st{display:flex;align-items:center;gap:8px;margin:2px 0 9px;font-size:11px;color:#8e8e8e;min-width:0}
-.hc-st>span:last-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hc-st>span:not(.pill){white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pill{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 8px 0 7px;border-radius:10px;font-size:11px;font-weight:700;white-space:nowrap;flex:none}
 .pill i{width:6px;height:6px;border-radius:50%;background:currentColor}
 .pill.ok{background:var(--ok-bg);color:var(--ok)}
@@ -2474,6 +2508,12 @@ button:disabled{cursor:default}
 .cwarn li{display:flex;gap:5px;align-items:flex-start}
 .cwarn .ico{width:13px;height:13px;flex:none;margin-top:1px}
 .conf.open .cwarn{display:none}
+.lpick-box{margin:0 0 9px}
+.lpick-t{font-size:11.5px;color:#a6a6a6;margin:0 0 5px}
+.lpick-row{display:flex;flex-wrap:wrap;gap:5px}
+.lpick{max-width:100%;min-width:0}
+.lpick-l{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.lpick.on,.lpick.on:hover:not(:disabled){background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent)}
 .rid-b{border:0;background:none;color:#a3a9ff;font:inherit;padding:0;cursor:pointer;text-decoration:underline dotted}
 .draft-foot{margin-top:7px;font-size:11px;color:#8e8e8e}
 .c-ok{color:var(--ok)}
@@ -2603,6 +2643,8 @@ button:disabled{cursor:default}
 .light .btn:hover:not(:disabled){background:#f0f0f0}
 .light .btn.primary{background:var(--accent-btn);border-color:var(--accent-btn);color:#fff}
 .light .btn.primary:hover:not(:disabled){background:var(--accent-btn-h)}
+.light .lpick-t{color:#777}
+.light .lpick.on,.light .lpick.on:hover:not(:disabled){background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent)}
 .light .diag{color:#555}
 .light .diag dt{color:#888}
 .light .diag dd{color:#333}
@@ -2793,8 +2835,10 @@ button:disabled{cursor:default}
       const rf = apiOn() && S.mode !== 'loading' && S.mode !== 'noid' && !inFlight()
         ? h('button', {class: 'st-rf', type: 'button', 'data-act': 'refresh', title: 'Обновить подсказку', 'aria-label': 'Обновить подсказку'}, icon('refresh'))
         : null;
+      const built = apiOn() && S.builtAt ? 'собрана в ' + S.builtAt : '';
       return h('div', {class: 'hc-st'}, h('span', {class: 'pill ' + p[0]}, h('i'), p[1]),
-        t ? h('span', null, 'на сообщение ' + t) : null, rf);
+        t ? h('span', null, 'на сообщение ' + t) : null,
+        built ? h('span', {title: 'Если клиент дописал после этого времени, нажмите «Обновить»'}, built) : null, rf);
     }
     function topicLine() {
       const m = cur();
@@ -2817,6 +2861,19 @@ button:disabled{cursor:default}
         // Неуверенность видна без клика; при раскрытой расшифровке строка прячется, чтобы не дублировать.
         m.warns.length ? h('ul', {class: 'cwarn'}, m.warns.map(w => h('li', null, icon('warn'), h('span', null, w)))) : null,
         list ? h('div', {class: 'reveal' + (o ? ' open' : '')}, h('div', {class: 'reveal-in'}, h('div', {class: 'cbd'}, list))) : null);
+    }
+    // Кнопки занятий: список помнит панель, подсвечено только то, что выбрал менеджер (свой выбор сервис не помечает).
+    function lessonPick() {
+      if (!apiOn() || !S.rid) return null;
+      const r = cur().reason;
+      const amb = !!(r && r.code === 'lesson.ambiguous');
+      if (!(S.lessonOpts.length > 1 || (amb && S.lessonOpts.length >= 1))) return null;
+      const off = inFlight() || S.mode === 'loading';
+      const row = h('div', {class: 'lpick-row'}, S.lessonOpts.map(o => h('button',
+        {class: 'btn xs lpick' + (o.id === S.lessonPicked ? ' on' : ''), type: 'button', 'data-act': 'lesson', 'data-k': o.id,
+          title: o.label, 'aria-pressed': String(o.id === S.lessonPicked), disabled: off},
+        h('span', {class: 'lpick-l'}, o.label))));
+      return h('div', {class: 'lpick-box'}, h('div', {class: 'lpick-t'}, amb ? 'Какое занятие имеет в виду клиент' : 'Другое занятие'), row);
     }
     function firstDoBox() {
       const m = cur();
@@ -3016,8 +3073,9 @@ button:disabled{cursor:default}
         return out;
       }
       if (S.mode === 'loading') {
-        const how = {open: 'Собираю подсказку', refresh: 'Обновляю подсказку', umskul_id_filled: 'В карточке появился ID Умскул - собираю подсказку',
-          topic_changed: 'Пересобираю по теме «' + S.loadTopic + '»'}[S.loadHow] || 'Собираю подсказку';
+        const how = S.lessonPicked && S.loadHow === 'refresh' ? (S.rebuildHow || 'Пересобираю по выбранному занятию')
+          : ({open: 'Собираю подсказку', refresh: 'Обновляю подсказку', umskul_id_filled: 'В карточке появился ID Умскул - собираю подсказку',
+            topic_changed: 'Пересобираю по теме «' + S.loadTopic + '»'}[S.loadHow] || 'Собираю подсказку');
         out.push(h('div', {class: 'stages'}, h('span', {class: 'st run'}, h('i', {class: 'spin'}), how)),
           h('div', {class: 'skel', 'aria-hidden': 'true'}, h('i'), h('i'), h('i'), h('i')),
           h('div', {class: 'hint-sm'}, 'Жду ответа сервиса, не дольше ' + Math.round(HINT_TIMEOUT_MS / 1000) + ' с'),
@@ -3044,7 +3102,7 @@ button:disabled{cursor:default}
           out.push(plaque('info', 'stop', 'Без подсказки', rtext || 'Для этого обращения текста подсказки нет.'));
         }
         if (S.notice) out.push(plaque(S.notice.cls, S.notice.cls === 'bad' ? 'stop' : 'warn', S.notice.title, S.notice.text));
-        out.push(topicLine(), firstDoBox(), factsFold(), whyFold(m.why, m.regs), fbFold(), diagFold());
+        out.push(topicLine(), lessonPick(), firstDoBox(), factsFold(), whyFold(m.why, m.regs), fbFold(), diagFold());
         return out;
       }
       if (S.mode === 'rebuilding') {
@@ -3062,7 +3120,7 @@ button:disabled{cursor:default}
         return out;
       }
       if (S.notice) out.push(plaque(S.notice.cls, S.notice.cls === 'bad' ? 'stop' : 'warn', S.notice.title, S.notice.text));
-      out.push(topicLine(), firstDoBox(), draftBox(), actionsRow(), factsFold(), whyFold(cur().why, cur().regs), fbFold(), diagFold());
+      out.push(topicLine(), lessonPick(), firstDoBox(), draftBox(), actionsRow(), factsFold(), whyFold(cur().why, cur().regs), fbFold(), diagFold());
       return out;
     }
 
@@ -3397,6 +3455,7 @@ button:disabled{cursor:default}
             break;
           case 'topic-open': openTopicPop(t); break;
           case 'topic': closePop(); chooseTopic(k); break;
+          case 'lesson': chooseLesson(Number(k)); break;
           case 'refind': R.findAt = 0; refindReply(true); ensureAll(true, true); log('поиск заново по кнопке'); render(); break;
           case 'copy': copyDiag(); break;
           default: break;
