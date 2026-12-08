@@ -823,13 +823,13 @@ try {
   }
 
   function start() {
-    const VERSION = '2026-12-07.1';
+    const VERSION = '2026-12-08.1';
     const LAYOUT_KEY = 'csai_demo_layout';
     const SEND_KEY = 'csai_demo_send_cases';
     const STATE_KEY = 'csai_demo_state';
     const API_KEY = 'csai_demo_api';
     const STAFF_KEY = 'csai_demo_staff_id';
-    const HINT_TIMEOUT_MS = 15000;
+    const HINT_TIMEOUT_MS = 45000;
     const EVENT_TIMEOUT_MS = 8000;
     const POLL_MS = 1000;
     const ID_POLL_MS = 3000;
@@ -1071,7 +1071,7 @@ try {
     let API = readApi();
     function apiOn() { return !!API.base; }
     function readStaff() {
-      const own = Number(staffId());
+      const own = Number(typeof CurrentStaffId !== 'undefined' ? CurrentStaffId : NaN);
       if (Number.isInteger(own) && own > 0) return own;
       const raw = String(lsGet(STAFF_KEY) || '').trim();
       const n = Number(raw);
