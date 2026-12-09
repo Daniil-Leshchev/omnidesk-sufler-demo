@@ -802,7 +802,6 @@ try {
  *   csai_demo_send_cases = '[123,456]' - CurrentCaseId, где «Отправить» нажимает штатную кнопку;
  *   csai_demo_state = 'noid'           - (только демо) начать с «Нет ID Умскул» и ждать, когда заполнят поле «ID Умскул»;
  *   csai_demo_api = 'http://localhost:8000' - режим сервиса: адрес one-support-assistant, без «/» в конце;
- *   csai_demo_staff_id = '77'          - staff_id для сервиса, только если на странице нет CurrentStaffId (целое > 0), по умолчанию 1.
  */
 (function () {
   'use strict';
@@ -823,12 +822,11 @@ try {
   }
 
   function start() {
-    const VERSION = '2026-12-08.1';
+    const VERSION = '2026-12-08.2';
     const LAYOUT_KEY = 'csai_demo_layout';
     const SEND_KEY = 'csai_demo_send_cases';
     const STATE_KEY = 'csai_demo_state';
     const API_KEY = 'csai_demo_api';
-    const STAFF_KEY = 'csai_demo_staff_id';
     const HINT_TIMEOUT_MS = 45000;
     const EVENT_TIMEOUT_MS = 8000;
     const POLL_MS = 1000;
@@ -946,6 +944,8 @@ try {
       if (r.status === 'failed') return 'failed';
       if (reason) {
         if (reason.code === 'client.no_umskul_id') return 'noid';
+        if (reason.code === 'topic.low_confidence') return 'unsure';
+        if (reason.code === 'client.out_of_pilot') return 'nopilot';
         if (PICK_CODES.indexOf(reason.code) >= 0) return 'pick';
         if (HUMAN_CODES.indexOf(reason.code) >= 0) return 'human';
         return 'nohint';
@@ -1072,10 +1072,7 @@ try {
     function apiOn() { return !!API.base; }
     function readStaff() {
       const own = Number(typeof CurrentStaffId !== 'undefined' ? CurrentStaffId : NaN);
-      if (Number.isInteger(own) && own > 0) return own;
-      const raw = String(lsGet(STAFF_KEY) || '').trim();
-      const n = Number(raw);
-      return raw && Number.isInteger(n) && n > 0 ? n : 1;
+      return Number.isInteger(own) && own > 0 ? own : null;
     }
 
     /* ---------- состояние ---------- */
@@ -2208,6 +2205,14 @@ try {
         render();
         return;
       }
+      const staff = readStaff();
+      if (!staff) {
+        S.mode = 'error';
+        S.err = {cls: 'bad', title: 'Нет staff_id', text: 'Нет, сервис staff_id сам не получает: на странице нет CurrentStaffId - подсказку не запрашиваю.'};
+        problem('apistaff', 'режим сервиса: нет числового CurrentStaffId - подсказку не запрашиваю');
+        render();
+        return;
+      }
       let parent = opts.parent || null;
       if (trigger !== 'open' && !parent) {
         log('пересборка (' + trigger + ') без прежнего ID ответа - запрашиваю как открытие');
@@ -2215,7 +2220,7 @@ try {
       }
       const tok = S.tok;
       const seq = ++S.reqSeq;
-      const body = hintBody(trigger, {parent, topicId: opts.topicId, lessonId: opts.lessonId}, readStaff(), VERSION);
+      const body = hintBody(trigger, {parent, topicId: opts.topicId, lessonId: opts.lessonId}, staff, VERSION);
       // Список занятий помнит панель: при выборе он остаётся, при любой другой пересборке - сбрасывается.
       if (!opts.lessonId) { S.lessonOpts = []; S.lessonPicked = null; }
       S.mode = 'loading';
@@ -2243,8 +2248,10 @@ try {
       }
       D.req = hhmmss() + ' · ' + trigger + ' · обращение ' + caseNum + ' · ' + (r.ok ? r.status : apiErrShort(r)) + ' · ' + r.ms + ' мс';
       if (r.status === 403 && r.data && r.data.code === 'panel.not_allowed') {
-        log('сервис: панель недоступна для этого сотрудника (panel.not_allowed) - блоки скрыты');
-        teardown('нет доступа к подсказкам');
+        log('сервис: панель недоступна для этого сотрудника (panel.not_allowed)');
+        S.mode = 'error';
+        S.err = {cls: 'warn', title: 'Подсказки недоступны', text: 'Подсказки пока доступны не всем менеджерам - обратитесь к КС.'};
+        render();
         return;
       }
       if (!r.ok || r.status === 202) {
@@ -2264,9 +2271,16 @@ try {
         render();
         return;
       }
+      if (m.kind === 'nopilot') {
+        S.mode = 'error';
+        S.err = {cls: 'bad', title: 'Обращение не из пилотной группы', text: (m.reason && m.reason.text) || 'Обращение не от клиента МЧП.'};
+        warn('сервис: обращение вне пилотной группы (' + trigger + ', обращение ' + caseNum + ')');
+        render();
+        return;
+      }
       applyHint(m, r.ms);
     }
-    const KIND_MODE = {ready: 'ready', noid: 'noid', human: 'human', nohint: 'nohint', pick: 'pick', failed: 'error', preparing: 'error'};
+    const KIND_MODE = {ready: 'ready', noid: 'noid', human: 'human', nohint: 'nohint', unsure: 'unsure', pick: 'pick', failed: 'error', preparing: 'error'};
     function applyHint(m, ms) {
       S.hint = m;
       S.builtAt = hhmmss();
@@ -2789,6 +2803,7 @@ button:disabled{cursor:default}
       if (S.mode === 'noid') return ['warn', 'Нет ID Умскул'];
       if (S.mode === 'rebuilding' || S.mode === 'loading') return ['wait', 'Готовится'];
       if (S.mode === 'human') return ['warn', 'Ответьте сами'];
+      if (S.mode === 'unsure') return ['warn', 'Тема не определена'];
       if (S.mode === 'nohint') return ['wait', 'Без подсказки'];
       if (S.mode === 'pick') return ['warn', 'Выберите тему'];
       if (S.mode === 'error') return [S.err && S.err.cls === 'warn' ? 'warn' : 'bad', S.err && S.err.cls === 'warn' ? 'Не готова' : 'Ошибка сервиса'];
@@ -2803,6 +2818,7 @@ button:disabled{cursor:default}
       if (S.mode === 'rebuilding') return [h('span', {class: 'k t-wait'}, 'Готовится'), ' · ID Умскул найден'];
       if (S.mode === 'loading') return [h('span', {class: 'k t-wait'}, 'Готовится'), ' · ' + S.rebuildHow];
       if (S.mode === 'human') return [h('span', {class: 'k t-warn'}, 'Ответьте сами'), cur().topic ? ' · ' + cur().topic.name : ''];
+      if (S.mode === 'unsure') return [h('span', {class: 'k t-warn'}, 'Тема не определена'), cur().topic ? ' · ' + cur().topic.name : ''];
       if (S.mode === 'nohint') return [h('span', {class: 'k t-wait'}, 'Без подсказки'), cur().topic ? ' · ' + cur().topic.name : ''];
       if (S.mode === 'pick') return [h('span', {class: 'k t-warn'}, 'Выберите тему сами')];
       if (S.mode === 'error') return [h('span', {class: 'k t-bad'}, S.err ? S.err.title : 'Ошибка сервиса')];
@@ -2991,7 +3007,7 @@ button:disabled{cursor:default}
         if (S.mode === 'loading') return 'готовится: запрос ' + S.loadHow + (S.loadTopic ? ' (тема «' + S.loadTopic + '»)' : '');
         if (S.mode === 'noid') return 'Нет ID Умскул (сервис) - жду заполнения поля' + tail;
         if (S.mode === 'error') return 'ошибка: ' + (S.err ? S.err.title : '-') + tail;
-        return ({ready: 'готов', human: 'ответьте сами', nohint: 'без подсказки', pick: 'выберите тему сами'}[S.mode] || S.mode) + tail;
+        return ({ready: 'готов', human: 'ответьте сами', nohint: 'без подсказки', unsure: 'тема не определена', pick: 'выберите тему сами'}[S.mode] || S.mode) + tail;
       }
       if (S.mode === 'noid') return 'Нет ID Умскул (csai_demo_state=noid) - жду заполнения поля';
       if (S.mode === 'rebuilding') return 'пересборка после «ID Умскул» (' + S.rebuildHow + ')';
@@ -3004,7 +3020,7 @@ button:disabled{cursor:default}
         ['Версия', VERSION + ' · запущен ' + D.started],
         ['Обращение', D.caseId + (D.caseSrc ? ' (' + D.caseSrc + ')' : '')],
         ['ID ответа', apiOn() ? (S.rid || 'нет - ответа сервиса ещё нет') : (S.mode === 'ready' ? S.rid : 'нет - подсказка не собрана')],
-        ['Данные', apiOn() ? 'сервис ' + API.base + ' · staff_id ' + readStaff()
+        ['Данные', apiOn() ? 'сервис ' + API.base + ' · staff_id ' + (readStaff() || 'нет')
           : (API.bad ? 'демо: адрес в ' + API_KEY + ' не разобран (нужен вид http://localhost:8000) - сетевых запросов нет' : 'демо, зашиты в скрипт - сетевых запросов нет')],
         ['Вариант', D.layout === '1' ? '1 - кнопки в карточке, без полосы' : '2 - карточка и полоса над полем ответа'],
         ['Состояние', modeLabel()],
@@ -3088,7 +3104,7 @@ button:disabled{cursor:default}
         out.push(plaque(e.cls, 'stop', e.title, e.text, refresh), diagFold());
         return out;
       }
-      if (S.mode === 'human' || S.mode === 'nohint' || S.mode === 'pick') {
+      if (S.mode === 'human' || S.mode === 'nohint' || S.mode === 'pick' || S.mode === 'unsure') {
         const m = cur();
         const rtext = m.reason ? m.reason.text : '';
         if (S.mode === 'human') {
@@ -3098,6 +3114,11 @@ button:disabled{cursor:default}
           const pickBtn = h('button', {class: 'btn xs', type: 'button', 'data-act': 'topic-open', 'aria-haspopup': 'menu', 'aria-expanded': 'false'},
             'Выбрать тему', icon('chevDown'));
           out.push(plaque('warn', 'warn', 'Выберите тему сами', rtext, pickBtn));
+        } else if (S.mode === 'unsure') {
+          const alts = m.topic ? m.topic.alts : [];
+          const altText = alts.length ? 'Возможные темы: ' + alts.map(t => t.title).join('; ') + '.' : '';
+          const ask = 'Уточните у ученика, что именно случилось, и выберите тему сами.';
+          out.push(plaque('warn', 'warn', 'Тема не определена', [rtext, ask, altText].filter(Boolean).join(' ')));
         } else {
           out.push(plaque('info', 'stop', 'Без подсказки', rtext || 'Для этого обращения текста подсказки нет.'));
         }
@@ -3281,9 +3302,9 @@ button:disabled{cursor:default}
         cls = e.cls === 'warn' ? 'warn' : 'bad';
         kids = [icon('stop'), h('b', null, e.title), h('span', {class: 'dim'}, e.text ? '· ' + e.text : ''), h('span', {class: 'sp'}),
           h('button', {class: 'btn xs', type: 'button', 'data-act': 'refresh', title: 'Запросить подсказку ещё раз'}, icon('refresh'), 'Обновить')];
-      } else if (S.mode === 'human' || S.mode === 'nohint' || S.mode === 'pick') {
+      } else if (S.mode === 'human' || S.mode === 'nohint' || S.mode === 'pick' || S.mode === 'unsure') {
         const m = cur();
-        const title = {human: 'Ответьте сами', nohint: 'Без подсказки', pick: 'Выберите тему сами'}[S.mode];
+        const title = {human: 'Ответьте сами', nohint: 'Без подсказки', pick: 'Выберите тему сами', unsure: 'Тема не определена'}[S.mode];
         const dim = S.mode === 'pick' ? 'выберите тему в карточке справа' : (m.topic ? m.topic.name : '');
         cls = S.mode === 'nohint' ? 'wait' : 'warn';
         kids = [icon(S.mode === 'pick' ? 'warn' : 'stop'), h('b', null, title), h('span', {class: 'dim'}, dim ? '· ' + dim : '')];
@@ -3743,7 +3764,7 @@ button:disabled{cursor:default}
     }
 
     function noteApi() {
-      if (API.base) log('режим сервиса: ' + API.base + ', staff_id ' + readStaff() + ' - карточка и события через сервис');
+      if (API.base) log('режим сервиса: ' + API.base + ', staff_id ' + (readStaff() || 'нет') + ' - карточка и события через сервис');
       else if (API.bad) warn(API_KEY + ' не разобран (нужен вид http://localhost:8000, без пути) - демо-данные, сетевых запросов нет');
       else log('режим сервиса выключен - демо-данные, сетевых запросов нет');
     }
