@@ -943,7 +943,7 @@ try {
       if (r.status === 'preparing') return 'preparing';
       if (r.status === 'failed') return 'failed';
       if (reason) {
-        if (reason.code === 'client.no_umskul_id') return 'noid';
+        if (reason.code === 'client.no_umschool_id') return 'noid';
         if (reason.code === 'topic.low_confidence') return 'unsure';
         if (reason.code === 'client.out_of_pilot') return 'nopilot';
         if (PICK_CODES.indexOf(reason.code) >= 0) return 'pick';
@@ -2273,7 +2273,7 @@ try {
       }
       if (m.kind === 'nopilot') {
         S.mode = 'error';
-        S.err = {cls: 'bad', title: 'Обращение не из пилотной группы', text: (m.reason && m.reason.text) || 'Обращение не от клиента МЧП.'};
+        S.err = {cls: 'info', title: 'Обращение не от клиента МЧП', text: (m.reason && m.reason.text) || ''};
         warn('сервис: обращение вне пилотной группы (' + trigger + ', обращение ' + caseNum + ')');
         render();
         return;
@@ -2800,12 +2800,13 @@ button:disabled{cursor:default}
     }
 
     function pillData() {
-      if (S.mode === 'noid') return ['warn', 'Нет ID Умскул'];
+      if (S.mode === 'noid') return ['wait', 'Нет ID Умскул'];
       if (S.mode === 'rebuilding' || S.mode === 'loading') return ['wait', 'Готовится'];
       if (S.mode === 'human') return ['warn', 'Ответьте сами'];
       if (S.mode === 'unsure') return ['warn', 'Тема не определена'];
       if (S.mode === 'nohint') return ['wait', 'Без подсказки'];
       if (S.mode === 'pick') return ['warn', 'Выберите тему'];
+      if (S.mode === 'error' && S.err && S.err.cls === 'info') return ['wait', 'Нет подсказки'];
       if (S.mode === 'error') return [S.err && S.err.cls === 'warn' ? 'warn' : 'bad', S.err && S.err.cls === 'warn' ? 'Не готова' : 'Ошибка сервиса'];
       if (S.phase === 'sent') return ['ok', 'Отправлено'];
       if (S.phase === 'sending') return ['wait', 'Отправляю…'];
@@ -3083,7 +3084,7 @@ button:disabled{cursor:default}
           icon('refresh'), 'Обновить');
         const m = cur();
         const title = apiOn() && m.reason && m.reason.text ? m.reason.text : 'Нет ID Умскул - заполните почту в карточке клиента, подсказка обновится сама';
-        out.push(plaque('warn', 'idcard', title, '', refresh));
+        out.push(plaque('info', 'idcard', title, '', refresh));
         if (S.notice) out.push(plaque(S.notice.cls, S.notice.cls === 'bad' ? 'stop' : 'warn', S.notice.title, S.notice.text));
         out.push(m.topic ? h('p', {class: 'topic-only'}, 'Тема: ', h('b', null, m.topic.name)) : null, firstDoBox(), whyFold(m.why, m.regs), fbFold(), diagFold());
         return out;
