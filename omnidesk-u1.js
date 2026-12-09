@@ -822,11 +822,10 @@ try {
   }
 
   function start() {
-    const VERSION = '2026-12-09.1';
+    const VERSION = '2026-12-09.2';
     const PREVIOUS_HINT_KEY = 'csai_demo_previous_hint';
     const PREVIOUS_HINT_TTL_MS = 30 * 60 * 1000;
     const WAITING_TITLE = 'Ждём ответ ученика';
-    const LESSON_CLARIFY_TITLE = 'Уточните, какое занятие имеет в виду ученик';
     const LAYOUT_KEY = 'csai_demo_layout';
     const SEND_KEY = 'csai_demo_send_cases';
     const STATE_KEY = 'csai_demo_state';
@@ -935,7 +934,25 @@ try {
       return [s, t].filter(Boolean).join(' · ');
     }
     const PICK_CODES = ['masking.failed', 'model.unavailable', 'model.invalid_output'];
-    const HUMAN_CODES = ['guard.red_list', 'model.needs_human'];
+    const HUMAN_CODES = ['guard.red_list', 'model.needs_human', 'topic.human_only'];
+    const HINT_ACTIONS = new Map([
+      ['lesson.ambiguous', {short: 'Уточните занятие', title: 'Уточните, какое занятие имеет в виду ученик',
+        text: 'Спросите, по какому предмету занятие и на какие дату и время оно назначено.'}],
+      ['subject.ambiguous', {short: 'Уточните предмет', text: 'Спросите, по какому предмету вопрос.'}],
+      ['subject.missing', {short: 'Сверьте предмет',
+        text: 'Названного предмета нет в расписании и покупках. Уточните у ученика предмет или пакет.'}],
+      ['lesson.date_outside', {short: 'Уточните дату занятия',
+        text: 'На указанную дату занятие не найдено. Сверьте с учеником дату и время исходного занятия.'}],
+      ['topic.low_confidence', {short: 'Уточните вопрос',
+        text: 'Спросите, что произошло и какая помощь нужна.'}],
+      ['lesson.unknown', {short: 'Выберите занятие заново',
+        text: 'Выбранного занятия больше нет в расписании. Сверьте расписание и выберите актуальное занятие.'}],
+      ['facts.unavailable', {short: 'Проверьте данные платформы',
+        text: 'Сверьте недостающие сведения в платформе перед ответом.'}],
+      ['template.fill_failed', {short: 'Проверьте данные для ответа',
+        text: 'В шаблоне не хватает данных платформы. Сверьте их и заполните ответ вручную.'}],
+    ]);
+    const ASSUMPTION_CODES = new Set(['lesson.assumed', 'lesson.date_missing', 'subject.assumed', 'freeze.assumed']);
     const BAD_REASON = {'не та тема': 'wrong_topic', 'неверный факт': 'wrong_fact', 'устарело': 'outdated',
       'не тот вариант шаблона': 'wrong_template_variant', 'тон или длина': 'tone_or_length', 'ответ не нужен': 'not_needed'};
     const FACT_STATUS = {empty: 'нет данных', unavailable: 'недоступно', ambiguous: 'неоднозначно'};
@@ -952,7 +969,7 @@ try {
         if (reason.code === 'topic.low_confidence') return 'unsure';
         if (reason.code === 'client.out_of_pilot') return 'nopilot';
         if (PICK_CODES.indexOf(reason.code) >= 0) return 'pick';
-        if (HUMAN_CODES.indexOf(reason.code) >= 0) return 'human';
+        if (r.mode === 'human_only' || HUMAN_CODES.includes(reason.code) || reason.code.startsWith('sensitive.')) return 'human';
         return 'nohint';
       }
       if (r.mode === 'human_only') return 'human';
@@ -989,7 +1006,7 @@ try {
         conf: c ? {pct: Math.max(0, Math.min(100, Math.round(Number(c.percent) || 0))),
           steps: arr(c.steps).filter(s => s && s.label).map(s => [s.status === 'warn' ? 'warn' : 'ok', str(s.label)])} : null,
         // Строки «!» под темой - только warnings[] (контракт §6.2), не пункты уверенности.
-        warns: arr(r.warnings).map(w => str(w && w.text)).filter(Boolean),
+        warns: arr(r.warnings).filter(w => w && w.text).map(w => ({code: str(w.code), text: str(w.text)})),
         // Занятия на выбор: после пересборки по выбору менеджера сервис отдаёт пустой список, поэтому панель помнит его сама.
         cands: arr(r.candidates).filter(c => c && Number.isInteger(c.lesson_id) && c.lesson_id > 0)
           .map(c => ({id: c.lesson_id, label: str(c.label) || str(c.subject) || ('занятие ' + c.lesson_id)})),
@@ -1059,7 +1076,7 @@ try {
       draft: {parts: DRAFT, text: DRAFT_TEXT, unfilled: false, tpl: TOPIC.tpl, checks: [{ok: true, label: TOPIC.check}]},
       topic: {id: 'demo', name: TOPIC.name, sub: TOPIC.sub, byManager: false, alts: []},
       conf: {pct: CONF_PCT, steps: CONF.map(c => [c[0], c[1]])},
-      warns: CONF_PCT < 100 ? CONF.filter(c => c[0] === 'warn').map(c => c[1]) : [],
+      warns: CONF_PCT < 100 ? CONF.filter(c => c[0] === 'warn').map(c => ({code: '', text: c[1]})) : [],
       firstDo: [], facts: FACTS, regs: [], handoff: '', why: WHY, msgTime: MSG_TIME, fromCache: false, stale: false, cands: [],
     };
     const DEMO_NOID = Object.assign({}, DEMO_MODEL, {why: WHY_NOID});
@@ -2847,13 +2864,24 @@ button:disabled{cursor:default}
       if (host && host.parentNode) host.parentNode.removeChild(host);
     }
 
+    function hintAction() {
+      if (S.mode !== 'nohint' && S.mode !== 'unsure') return null;
+      const {reason, warns} = cur();
+      if (!reason) return null;
+      // Не подменяем сбой платформы уточнением к ученику. Неоднозначность предмета
+      // объясняет отсутствие варианта, но сама по себе не отменяет другие причины.
+      if (reason.code === 'variant.not_found' && warns.some(w => w.code === 'subject.ambiguous')) {
+        return HINT_ACTIONS.get('subject.ambiguous');
+      }
+      return HINT_ACTIONS.get(reason.code) || null;
+    }
     function pillData() {
       if (S.mode === 'noid') return ['wait', 'Нет ID Умскул'];
       if (S.mode === 'rebuilding' || S.mode === 'loading') return ['wait', 'Готовится'];
       if (S.mode === 'human') return ['warn', 'Ответьте сами'];
-      if (S.mode === 'unsure') return ['warn', 'Тема не определена'];
       if (S.mode === 'waiting') return ['idle', WAITING_TITLE];
-      if (lessonNeedsClarification()) return ['warn', 'Уточните занятие'];
+      const action = hintAction();
+      if (action) return ['warn', action.short];
       if (S.mode === 'nohint') return ['wait', 'Без подсказки'];
       if (S.mode === 'pick') return ['warn', 'Выберите тему'];
       if (S.mode === 'error' && S.err && S.err.cls === 'info') return ['wait', 'Нет подсказки'];
@@ -2869,9 +2897,9 @@ button:disabled{cursor:default}
       if (S.mode === 'rebuilding') return [h('span', {class: 'k t-wait'}, 'Готовится'), ' · ID Умскул найден'];
       if (S.mode === 'loading') return [h('span', {class: 'k t-wait'}, 'Готовится'), ' · ' + S.rebuildHow];
       if (S.mode === 'human') return [h('span', {class: 'k t-warn'}, 'Ответьте сами'), cur().topic ? ' · ' + cur().topic.name : ''];
-      if (S.mode === 'unsure') return [h('span', {class: 'k t-warn'}, 'Тема не определена'), cur().topic ? ' · ' + cur().topic.name : ''];
       if (S.mode === 'waiting') return [h('span', {class: 'k t-wait'}, WAITING_TITLE)];
-      if (lessonNeedsClarification()) return [h('span', {class: 'k t-warn'}, 'Уточните занятие')];
+      const action = hintAction();
+      if (action) return [h('span', {class: 'k t-warn'}, action.short)];
       if (S.mode === 'nohint') return [h('span', {class: 'k t-wait'}, 'Без подсказки'), cur().topic ? ' · ' + cur().topic.name : ''];
       if (S.mode === 'pick') return [h('span', {class: 'k t-warn'}, 'Выберите тему сами')];
       if (S.mode === 'error') return [h('span', {class: 'k t-bad'}, S.err ? S.err.title : 'Ошибка сервиса')];
@@ -2909,6 +2937,23 @@ button:disabled{cursor:default}
         t ? h('span', null, 'на сообщение ' + t) : null,
         built ? h('span', {title: 'Если клиент дописал после этого времени, нажмите «Обновить»'}, built) : null, rf);
     }
+    function topicWarnings(m) {
+      const action = hintAction();
+      const items = m.warns.map(w => typeof w === 'string' ? {code: '', text: w} : w).filter(w => {
+        if (!action) return true;
+        // Предупреждения о предметах могут содержать названия из расписания и покупок.
+        return w.code !== (m.reason && m.reason.code) || w.code.startsWith('subject.');
+      });
+      if (!items.length) return null;
+      return h('ul', {class: 'cwarn'}, items.map(w => {
+        const actionText = w.code === 'subject.ambiguous' && action !== HINT_ACTIONS.get(w.code)
+          && (S.mode === 'ready' || S.mode === 'nohint') ? 'Уточните предмет. ' : '';
+        const check = m.draft && (ASSUMPTION_CODES.has(w.code) || HINT_ACTIONS.has(w.code)) && !actionText;
+        const text = w.code === 'question.secondary' ? w.text.charAt(0).toUpperCase() + w.text.slice(1) : w.text;
+        return h('li', null, icon('warn'), h('span', null,
+          check ? h('b', null, 'Проверьте предположение. ') : actionText, text));
+      }));
+    }
     function topicLine() {
       const m = cur();
       if (!m.topic) return null;
@@ -2928,7 +2973,7 @@ button:disabled{cursor:default}
             title: 'Из чего сложилась уверенность'}, h('span', null, 'уверенность'), h('b', null, conf.pct + '%')) : null),
         m.topic.byManager ? h('div', {class: 'tsub'}, 'тема выбрана вручную') : null,
         // Неуверенность видна без клика; при раскрытой расшифровке строка прячется, чтобы не дублировать.
-        m.warns.length ? h('ul', {class: 'cwarn'}, m.warns.map(w => h('li', null, icon('warn'), h('span', null, w)))) : null,
+        topicWarnings(m),
         list ? h('div', {class: 'reveal' + (o ? ' open' : '')}, h('div', {class: 'reveal-in'}, h('div', {class: 'cbd'}, list))) : null);
     }
     function lessonNeedsClarification() {
@@ -3177,6 +3222,7 @@ button:disabled{cursor:default}
       if (S.mode === 'human' || S.mode === 'nohint' || S.mode === 'pick' || S.mode === 'unsure') {
         const m = cur();
         const rtext = m.reason ? m.reason.text : '';
+        const action = hintAction();
         if (S.mode === 'human') {
           const parts = [rtext && rtext !== 'Ответьте сами' ? rtext : '', m.handoff ? 'Передайте: ' + m.handoff : ''].filter(Boolean);
           out.push(plaque('warn', 'stop', 'Ответьте сами', parts.join('. ') || 'Подсказки с текстом для этой темы нет.'));
@@ -3184,14 +3230,15 @@ button:disabled{cursor:default}
           const pickBtn = h('button', {class: 'btn xs', type: 'button', 'data-act': 'topic-open', 'aria-haspopup': 'menu', 'aria-expanded': 'false'},
             'Выбрать тему', icon('chevDown'));
           out.push(plaque('warn', 'warn', 'Выберите тему сами', rtext, pickBtn));
-        } else if (S.mode === 'unsure') {
-          const alts = m.topic ? m.topic.alts : [];
-          const altText = alts.length ? 'Возможные темы: ' + alts.map(t => t.title).join('; ') + '.' : '';
-          const ask = 'Уточните у ученика, что именно случилось, и выберите тему сами.';
-          out.push(plaque('warn', 'warn', 'Тема не определена', [rtext, ask, altText].filter(Boolean).join(' ')));
-        } else if (lessonNeedsClarification()) {
-          out.push(plaque('warn', 'warn', LESSON_CLARIFY_TITLE,
-            'Спросите, по какому предмету занятие и на какие дату и время оно назначено.'));
+        } else if (action) {
+          const alts = S.mode === 'unsure' && m.topic ? m.topic.alts : [];
+          const altText = alts.length ? ' Возможные темы: ' + alts.map(t => t.title).join(', ') + '.' : '';
+          const reschedule = m.reason.code === 'lesson.date_outside' && m.topic && m.topic.id === 'reschedule';
+          const detail = reschedule ? ' Уточните также, на какую дату ученик хочет перенести занятие.' : '';
+          const pickBtn = S.mode === 'unsure' && !m.topic
+            ? h('button', {class: 'btn xs', type: 'button', 'data-act': 'topic-open', 'aria-haspopup': 'menu', 'aria-expanded': 'false'},
+              'Выбрать тему', icon('chevDown')) : null;
+          out.push(plaque('warn', 'warn', action.title || action.short, action.text + detail + altText, pickBtn));
         } else {
           const text = m.reason && m.reason.code === 'message.empty' ? 'В сообщении ученика нет текста.' : rtext;
           out.push(plaque('info', 'stop', 'Без подсказки', text || 'Для этого обращения текста подсказки нет.'));
@@ -3361,6 +3408,7 @@ button:disabled{cursor:default}
     function renderStrip() {
       if (!stripWrap) return;
       let cls, kids;
+      const action = hintAction();
       const undo = () => h('button', {class: 'btn xs', type: 'button', 'data-act': 'undo'}, icon('undo'), 'Вернуть как было');
       if (S.mode === 'noid') {
         cls = 'warn';
@@ -3379,12 +3427,12 @@ button:disabled{cursor:default}
       } else if (S.mode === 'waiting') {
         cls = 'wait';
         kids = [h('b', null, WAITING_TITLE)];
-      } else if (lessonNeedsClarification()) {
+      } else if (action) {
         cls = 'warn';
-        kids = [icon('warn'), h('b', null, LESSON_CLARIFY_TITLE)];
-      } else if (S.mode === 'human' || S.mode === 'nohint' || S.mode === 'pick' || S.mode === 'unsure') {
+        kids = [icon('warn'), h('b', null, action.short)];
+      } else if (S.mode === 'human' || S.mode === 'nohint' || S.mode === 'pick') {
         const m = cur();
-        const title = {human: 'Ответьте сами', nohint: 'Без подсказки', pick: 'Выберите тему сами', unsure: 'Тема не определена'}[S.mode];
+        const title = {human: 'Ответьте сами', nohint: 'Без подсказки', pick: 'Выберите тему сами'}[S.mode];
         const dim = S.mode === 'pick' ? 'выберите тему в карточке справа' : (m.topic ? m.topic.name : '');
         cls = S.mode === 'nohint' ? 'wait' : 'warn';
         kids = [icon(S.mode === 'pick' ? 'warn' : 'stop'), h('b', null, title), h('span', {class: 'dim'}, dim ? '· ' + dim : '')];
