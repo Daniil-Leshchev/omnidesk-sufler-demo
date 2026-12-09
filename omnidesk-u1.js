@@ -822,7 +822,11 @@ try {
   }
 
   function start() {
-    const VERSION = '2026-12-08.2';
+    const VERSION = '2026-12-09.1';
+    const PREVIOUS_HINT_KEY = 'csai_demo_previous_hint';
+    const PREVIOUS_HINT_TTL_MS = 30 * 60 * 1000;
+    const WAITING_TITLE = 'Ждём ответ ученика';
+    const LESSON_CLARIFY_TITLE = 'Уточните, какое занятие имеет в виду ученик';
     const LAYOUT_KEY = 'csai_demo_layout';
     const SEND_KEY = 'csai_demo_send_cases';
     const STATE_KEY = 'csai_demo_state';
@@ -943,6 +947,7 @@ try {
       if (r.status === 'preparing') return 'preparing';
       if (r.status === 'failed') return 'failed';
       if (reason) {
+        if (reason.code === 'message.empty' && r.answered_message_at === null) return 'waiting';
         if (reason.code === 'client.no_umschool_id') return 'noid';
         if (reason.code === 'topic.low_confidence') return 'unsure';
         if (reason.code === 'client.out_of_pilot') return 'nopilot';
@@ -1089,14 +1094,14 @@ try {
         confirmFor: null, notice: null, prev: null, insertedFor: null,
         sent: null, bad: null, badState: '', badSend: null, flags: {}, tok: 0,
         // режим сервиса: модель карточки из ответа, последний полученный ID ответа, номер запроса, ошибка
-        hint: null, lastRid: '', reqSeq: 0, loadHow: '', loadTopic: '', err: null,
+        hint: null, previousHint: null, lastRid: '', reqSeq: 0, loadHow: '', loadTopic: '', err: null,
         // занятия на выбор: список, запомненный панелью, и занятие, выбранное менеджером (сервис свой выбор не помечает)
         lessonOpts: [], lessonPicked: null,
       };
     }
     // Модель карточки: ответ сервиса или зашитые демо-данные.
     function cur() {
-      if (apiOn()) return S.hint || EMPTY_MODEL;
+      if (apiOn()) return (S.mode === 'waiting' ? S.previousHint : S.hint) || EMPTY_MODEL;
       return S.mode === 'noid' ? DEMO_NOID : DEMO_MODEL;
     }
     function draftText() {
@@ -2069,11 +2074,15 @@ try {
       S.notice = null;
       S.sent = {time: hhmm(), edit: editLabel(text, base), how};
       sendEvent('sent', {edit_percent: editPercent(text, base), sent_via: via});
+      if (apiOn()) {
+        S.previousHint = S.hint;
+        S.mode = 'waiting';
+      }
       log('отправлено через ' + how + ', ' + S.sent.edit + ', ID ответа ' + S.rid);
       render();
       const tok = S.tok;
       setTimeout(() => {
-        if (tok === S.tok && S.phase === 'sent') setCollapsed(true);
+        if (tok === S.tok && S.phase === 'sent' && !apiOn()) setCollapsed(true);
       }, RM ? 0 : 900);
     }
 
@@ -2107,26 +2116,33 @@ try {
       render();
     }
 
-    // Отправка менеджером штатной кнопкой после «Изменить»: считаем правку для строки «Отправлено».
+    function canWatchNativeSend() {
+      return S.phase === 'inserted' || (apiOn() && S.phase === 'idle' && S.hint &&
+        S.mode !== 'waiting' && S.mode !== 'loading' && S.mode !== 'error');
+    }
     function watchNativeSend(how) {
       const ed = R.editor;
       if (!ed) return;
       const text = edRead(ed);
-      const tok = S.tok;
+      const {tok, reqSeq, phase} = S;
       setTimeout(() => {
-        if (tok !== S.tok || S.phase !== 'inserted') return;
-        if (editorEmptyNow() && norm(text)) finishSent(text, how, 'native_after_insert');
-        else log('после нажатия (' + how + ') поле не очистилось за 1,5 с - отправку не засчитываю');
+        if (tok !== S.tok || reqSeq !== S.reqSeq || phase !== S.phase) return;
+        if (!editorEmptyNow() || !norm(text)) {
+          log('после нажатия (' + how + ') поле не очистилось за 1,5 с - отправку не засчитываю');
+          return;
+        }
+        if (phase === 'inserted') finishSent(text, how, 'native_after_insert');
+        else apiRefresh('ответ менеджера');
       }, 1500);
     }
     function onDocClick(e) {
-      if (!e.isTrusted || S.phase !== 'inserted' || !R.send) return;
+      if (!e.isTrusted || !canWatchNativeSend() || !R.send) return;
       const b = R.send.el;
       if (e.target === b || (e.target instanceof Node && b.contains(e.target))) watchNativeSend('штатную кнопку Omnidesk');
     }
     function onDocKey(e) {
       if (e.key === 'Escape') { closePop(); hideTip(); }
-      if (!e.isTrusted || S.phase !== 'inserted' || !R.editor) return;
+      if (!e.isTrusted || !canWatchNativeSend() || !R.editor) return;
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && e.target instanceof Node && R.editor.el.contains(e.target)) {
         watchNativeSend('Ctrl+Enter');
       }
@@ -2280,8 +2296,40 @@ try {
       }
       applyHint(m, r.ms);
     }
-    const KIND_MODE = {ready: 'ready', noid: 'noid', human: 'human', nohint: 'nohint', unsure: 'unsure', pick: 'pick', failed: 'error', preparing: 'error'};
+    const KIND_MODE = {waiting: 'waiting', ready: 'ready', noid: 'noid', human: 'human', nohint: 'nohint', unsure: 'unsure', pick: 'pick', failed: 'error', preparing: 'error'};
+    function previousHintScope() {
+      return [API.base, readStaff(), apiCaseNum()].join('|');
+    }
+    // Один предыдущий результат на вкладку нужен, чтобы показать подсказку после перезагрузки Омнидеска.
+    function readPreviousHint() {
+      try {
+        const saved = JSON.parse(window.sessionStorage.getItem(PREVIOUS_HINT_KEY));
+        if (!saved) return null;
+        if (saved.expiresAt <= Date.now()) {
+          window.sessionStorage.removeItem(PREVIOUS_HINT_KEY);
+          return null;
+        }
+        return saved.scope === previousHintScope() && saved.hint && saved.hint.topic ? saved.hint : null;
+      } catch (e) { return null; }
+    }
+    function rememberHint(m) {
+      try {
+        if (m.topic) {
+          window.sessionStorage.setItem(PREVIOUS_HINT_KEY, JSON.stringify({
+            scope: previousHintScope(), expiresAt: Date.now() + PREVIOUS_HINT_TTL_MS, hint: m,
+          }));
+        } else if (readPreviousHint()) {
+          window.sessionStorage.removeItem(PREVIOUS_HINT_KEY);
+        }
+      } catch (e) { /* Вкладка может запрещать сохранение. */ }
+    }
     function applyHint(m, ms) {
+      if (m.kind === 'waiting') {
+        S.previousHint = S.previousHint || (S.hint && S.hint.topic ? S.hint : readPreviousHint());
+      } else if (m.kind !== 'failed' && m.kind !== 'preparing') {
+        S.previousHint = null;
+        rememberHint(m);
+      }
       S.hint = m;
       S.builtAt = hhmmss();
       S.rid = m.rid;
@@ -2482,7 +2530,7 @@ button:disabled{cursor:default}
 .pill i{width:6px;height:6px;border-radius:50%;background:currentColor}
 .pill.ok{background:var(--ok-bg);color:var(--ok)}
 .pill.acc{background:var(--accent-soft);color:var(--accent)}
-.pill.wait{background:var(--wait-bg);color:var(--wait)}
+.pill.wait,.pill.idle{background:var(--wait-bg);color:var(--wait)}
 .pill.warn{background:var(--warn-bg);color:var(--warn)}
 .pill.wait i{animation:pulse 1.2s infinite}
 @keyframes pulse{50%{opacity:.35}}
@@ -2804,6 +2852,8 @@ button:disabled{cursor:default}
       if (S.mode === 'rebuilding' || S.mode === 'loading') return ['wait', 'Готовится'];
       if (S.mode === 'human') return ['warn', 'Ответьте сами'];
       if (S.mode === 'unsure') return ['warn', 'Тема не определена'];
+      if (S.mode === 'waiting') return ['idle', WAITING_TITLE];
+      if (lessonNeedsClarification()) return ['warn', 'Уточните занятие'];
       if (S.mode === 'nohint') return ['wait', 'Без подсказки'];
       if (S.mode === 'pick') return ['warn', 'Выберите тему'];
       if (S.mode === 'error' && S.err && S.err.cls === 'info') return ['wait', 'Нет подсказки'];
@@ -2820,6 +2870,8 @@ button:disabled{cursor:default}
       if (S.mode === 'loading') return [h('span', {class: 'k t-wait'}, 'Готовится'), ' · ' + S.rebuildHow];
       if (S.mode === 'human') return [h('span', {class: 'k t-warn'}, 'Ответьте сами'), cur().topic ? ' · ' + cur().topic.name : ''];
       if (S.mode === 'unsure') return [h('span', {class: 'k t-warn'}, 'Тема не определена'), cur().topic ? ' · ' + cur().topic.name : ''];
+      if (S.mode === 'waiting') return [h('span', {class: 'k t-wait'}, WAITING_TITLE)];
+      if (lessonNeedsClarification()) return [h('span', {class: 'k t-warn'}, 'Уточните занятие')];
       if (S.mode === 'nohint') return [h('span', {class: 'k t-wait'}, 'Без подсказки'), cur().topic ? ' · ' + cur().topic.name : ''];
       if (S.mode === 'pick') return [h('span', {class: 'k t-warn'}, 'Выберите тему сами')];
       if (S.mode === 'error') return [h('span', {class: 'k t-bad'}, S.err ? S.err.title : 'Ошибка сервиса')];
@@ -2852,7 +2904,7 @@ button:disabled{cursor:default}
       const rf = apiOn() && S.mode !== 'loading' && S.mode !== 'noid' && !inFlight()
         ? h('button', {class: 'st-rf', type: 'button', 'data-act': 'refresh', title: 'Обновить подсказку', 'aria-label': 'Обновить подсказку'}, icon('refresh'))
         : null;
-      const built = apiOn() && S.builtAt ? 'собрана в ' + S.builtAt : '';
+      const built = apiOn() && S.mode !== 'waiting' && S.builtAt ? 'собрана в ' + S.builtAt : '';
       return h('div', {class: 'hc-st'}, h('span', {class: 'pill ' + p[0]}, h('i'), p[1]),
         t ? h('span', null, 'на сообщение ' + t) : null,
         built ? h('span', {title: 'Если клиент дописал после этого времени, нажмите «Обновить»'}, built) : null, rf);
@@ -2866,7 +2918,7 @@ button:disabled{cursor:default}
         h('span', {class: 'ci'}, icon(c[0] === 'ok' ? 'check' : 'warn')), h('span', null, c[1])))) : null;
       const title = m.topic.name + (m.topic.sub ? ' · ' + m.topic.sub : '');
       // В режиме сервиса тема - кнопка меню «Другая тема».
-      const name = apiOn() && S.rid
+      const name = apiOn() && S.rid && S.mode !== 'waiting'
         ? h('button', {class: 'tname tpick', type: 'button', 'data-act': 'topic-open', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
           title: title + ' - выбрать другую тему'}, h('span', null, m.topic.name), icon('chevDown'))
         : h('span', {class: 'tname', title}, m.topic.name);
@@ -2879,18 +2931,21 @@ button:disabled{cursor:default}
         m.warns.length ? h('ul', {class: 'cwarn'}, m.warns.map(w => h('li', null, icon('warn'), h('span', null, w)))) : null,
         list ? h('div', {class: 'reveal' + (o ? ' open' : '')}, h('div', {class: 'reveal-in'}, h('div', {class: 'cbd'}, list))) : null);
     }
+    function lessonNeedsClarification() {
+      const reason = cur().reason;
+      return S.mode === 'nohint' && !!reason && reason.code === 'lesson.ambiguous';
+    }
     // Кнопки занятий: список помнит панель, подсвечено только то, что выбрал менеджер (свой выбор сервис не помечает).
     function lessonPick() {
       if (!apiOn() || !S.rid) return null;
-      const r = cur().reason;
-      const amb = !!(r && r.code === 'lesson.ambiguous');
+      const amb = lessonNeedsClarification();
       if (!(S.lessonOpts.length > 1 || (amb && S.lessonOpts.length >= 1))) return null;
       const off = inFlight() || S.mode === 'loading';
       const row = h('div', {class: 'lpick-row'}, S.lessonOpts.map(o => h('button',
         {class: 'btn xs lpick' + (o.id === S.lessonPicked ? ' on' : ''), type: 'button', 'data-act': 'lesson', 'data-k': o.id,
           title: o.label, 'aria-pressed': String(o.id === S.lessonPicked), disabled: off},
         h('span', {class: 'lpick-l'}, o.label))));
-      return h('div', {class: 'lpick-box'}, h('div', {class: 'lpick-t'}, amb ? 'Какое занятие имеет в виду клиент' : 'Другое занятие'), row);
+      return h('div', {class: 'lpick-box'}, h('div', {class: 'lpick-t'}, amb ? 'Выберите занятие после уточнения' : 'Другое занятие'), row);
     }
     function firstDoBox() {
       const m = cur();
@@ -2909,7 +2964,8 @@ button:disabled{cursor:default}
       });
       const checks = d.checks.map((c, i) => [i ? ' · ' : '', h('span', {class: c.ok ? 'c-ok' : 't-warn'}, (c.ok ? '✓ ' : '! ') + c.label)]);
       return h('div', {class: 'draft'}, h('div', {class: 'draft-text'}, parts),
-        h('div', {class: 'draft-foot'}, d.tpl ? 'Шаблон КС «' + d.tpl + '» · ' : '', checks, ' ', ridNode()));
+        h('div', {class: 'draft-foot'}, d.tpl ? 'Шаблон КС «' + d.tpl + '» · ' : '', checks, ' ',
+          S.mode === 'waiting' ? h('span', {class: 'rid'}, '· ID ответа ' + cur().rid) : ridNode()));
     }
     function ridNode() {
       return h('span', {class: 'rid'}, '· ID ответа ', h('button', {class: 'rid-b', type: 'button', 'data-act': 'copy-rid',
@@ -2951,7 +3007,9 @@ button:disabled{cursor:default}
       return h('div', {class: 'actions'}, sendBtn, editBtn);
     }
     function factsFold() {
-      const facts = cur().facts;
+      const blocked = lessonNeedsClarification();
+      const facts = cur().facts.filter(f => !blocked || !f.w || f.k === 'lesson.summary'
+        || !/^(lesson|reschedule_info|tutor_slots)\./.test(f.k));
       if (!facts.length) return null;
       const ok = facts.filter(f => !f.w).length, w = facts.length - ok;
       const summary = ok + ' ' + plural(ok, 'факт', 'факта', 'фактов') + ' ✓' + (w ? ' · ' + w + ' ' + plural(w, 'уточняется', 'уточняются', 'уточняются') : '');
@@ -2961,8 +3019,8 @@ button:disabled{cursor:default}
           title: 'Открыть в платформе для сверки', 'aria-label': 'Открыть в платформе - ' + f.l}, '↗') : null;
         return h('div', {class: 'fact' + (fl ? ' flagged' : '')}, h('span', {class: 'fk'}, f.l),
           h('span', {class: 'fv'}, f.v, open ? ' ' : null, open, h('small', {class: f.w ? 'w' : null}, fl ? 'отмечено: неверный факт' : f.m)),
-          h('button', {class: 'flag', type: 'button', 'data-act': 'flag', 'data-k': f.k, title: 'Отметить: неверный факт',
-            'aria-label': 'Отметить: неверный факт - ' + f.l, 'aria-pressed': String(fl)}, icon('flag')));
+          S.mode === 'waiting' ? null : h('button', {class: 'flag', type: 'button', 'data-act': 'flag', 'data-k': f.k,
+            title: 'Отметить: неверный факт', 'aria-label': 'Отметить: неверный факт - ' + f.l, 'aria-pressed': String(fl)}, icon('flag')));
       });
       return fold('facts', 'Из платформы', rows, summary);
     }
@@ -3008,7 +3066,7 @@ button:disabled{cursor:default}
         if (S.mode === 'loading') return 'готовится: запрос ' + S.loadHow + (S.loadTopic ? ' (тема «' + S.loadTopic + '»)' : '');
         if (S.mode === 'noid') return 'Нет ID Умскул (сервис) - жду заполнения поля' + tail;
         if (S.mode === 'error') return 'ошибка: ' + (S.err ? S.err.title : '-') + tail;
-        return ({ready: 'готов', human: 'ответьте сами', nohint: 'без подсказки', unsure: 'тема не определена', pick: 'выберите тему сами'}[S.mode] || S.mode) + tail;
+        return ({waiting: 'ждём ответ ученика', ready: 'готов', human: 'ответьте сами', nohint: 'без подсказки', unsure: 'тема не определена', pick: 'выберите тему сами'}[S.mode] || S.mode) + tail;
       }
       if (S.mode === 'noid') return 'Нет ID Умскул (csai_demo_state=noid) - жду заполнения поля';
       if (S.mode === 'rebuilding') return 'пересборка после «ID Умскул» (' + S.rebuildHow + ')';
@@ -3104,6 +3162,18 @@ button:disabled{cursor:default}
         out.push(plaque(e.cls, 'stop', e.title, e.text, refresh), diagFold());
         return out;
       }
+      if (S.mode === 'waiting') {
+        const m = cur();
+        if (S.sent) {
+          out.push(h('div', {class: 'sent-line'}, icon('check'), h('b', null, 'Отправлено ' + S.sent.time), h('span', null, '· ' + S.sent.edit)));
+        }
+        if (m.topic) {
+          out.push(h('p', {class: 'topic-only'}, 'Предыдущая подсказка'), topicLine(), draftBox(), firstDoBox(),
+            factsFold(), whyFold(m.why, m.regs));
+        }
+        out.push(diagFold());
+        return out;
+      }
       if (S.mode === 'human' || S.mode === 'nohint' || S.mode === 'pick' || S.mode === 'unsure') {
         const m = cur();
         const rtext = m.reason ? m.reason.text : '';
@@ -3119,8 +3189,12 @@ button:disabled{cursor:default}
           const altText = alts.length ? 'Возможные темы: ' + alts.map(t => t.title).join('; ') + '.' : '';
           const ask = 'Уточните у ученика, что именно случилось, и выберите тему сами.';
           out.push(plaque('warn', 'warn', 'Тема не определена', [rtext, ask, altText].filter(Boolean).join(' ')));
+        } else if (lessonNeedsClarification()) {
+          out.push(plaque('warn', 'warn', LESSON_CLARIFY_TITLE,
+            'Спросите, по какому предмету занятие и на какие дату и время оно назначено.'));
         } else {
-          out.push(plaque('info', 'stop', 'Без подсказки', rtext || 'Для этого обращения текста подсказки нет.'));
+          const text = m.reason && m.reason.code === 'message.empty' ? 'В сообщении ученика нет текста.' : rtext;
+          out.push(plaque('info', 'stop', 'Без подсказки', text || 'Для этого обращения текста подсказки нет.'));
         }
         if (S.notice) out.push(plaque(S.notice.cls, S.notice.cls === 'bad' ? 'stop' : 'warn', S.notice.title, S.notice.text));
         out.push(topicLine(), lessonPick(), firstDoBox(), factsFold(), whyFold(m.why, m.regs), fbFold(), diagFold());
@@ -3302,6 +3376,12 @@ button:disabled{cursor:default}
         cls = e.cls === 'warn' ? 'warn' : 'bad';
         kids = [icon('stop'), h('b', null, e.title), h('span', {class: 'dim'}, e.text ? '· ' + e.text : ''), h('span', {class: 'sp'}),
           h('button', {class: 'btn xs', type: 'button', 'data-act': 'refresh', title: 'Запросить подсказку ещё раз'}, icon('refresh'), 'Обновить')];
+      } else if (S.mode === 'waiting') {
+        cls = 'wait';
+        kids = [h('b', null, WAITING_TITLE)];
+      } else if (lessonNeedsClarification()) {
+        cls = 'warn';
+        kids = [icon('warn'), h('b', null, LESSON_CLARIFY_TITLE)];
       } else if (S.mode === 'human' || S.mode === 'nohint' || S.mode === 'pick' || S.mode === 'unsure') {
         const m = cur();
         const title = {human: 'Ответьте сами', nohint: 'Без подсказки', pick: 'Выберите тему сами', unsure: 'Тема не определена'}[S.mode];
