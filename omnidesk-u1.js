@@ -3141,7 +3141,7 @@ button:disabled{cursor:default}
         return out;
       }
       if (S.notice) out.push(plaque(S.notice.cls, S.notice.cls === 'bad' ? 'stop' : 'warn', S.notice.title, S.notice.text));
-      out.push(topicLine(), lessonPick(), firstDoBox(), draftBox(), actionsRow(), factsFold(), whyFold(cur().why, cur().regs), fbFold(), diagFold());
+      out.push(topicLine(), lessonPick(), draftBox(), firstDoBox(), actionsRow(), factsFold(), whyFold(cur().why, cur().regs), fbFold(), diagFold());
       return out;
     }
 
