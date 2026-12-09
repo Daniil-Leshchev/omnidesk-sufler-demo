@@ -2172,7 +2172,7 @@ try {
     }
     // Текст для карточки: message сервиса - готовый текст для менеджера (контракт §6.3), без ПДн.
     function apiErrText(r) {
-      if (r.kind === 'timeout') return 'Сервис не ответил за ' + Math.round(HINT_TIMEOUT_MS / 1000) + ' с.';
+      if (r.kind === 'timeout') return 'Сервис не ответил вовремя.';
       if (r.kind === 'network') return 'Нет связи с сервисом ' + API.base + '. Подробности - в «Диагностике».';
       if (r.kind === 'http') return (r.data && r.data.message ? String(r.data.message).slice(0, 200) : 'Ответ ' + r.status + '.') + (r.data && r.data.code ? ' (' + r.data.code + ')' : '');
       return apiErrShort(r) + '.';
@@ -2273,7 +2273,7 @@ try {
       }
       if (m.kind === 'nopilot') {
         S.mode = 'error';
-        S.err = {cls: 'info', title: 'Обращение не от клиента МЧП', text: (m.reason && m.reason.text) || ''};
+        S.err = {cls: 'info', title: 'Обращение не от клиента МЧП', text: ''};
         warn('сервис: обращение вне пилотной группы (' + trigger + ', обращение ' + caseNum + ')');
         render();
         return;
@@ -3095,7 +3095,6 @@ button:disabled{cursor:default}
             topic_changed: 'Пересобираю по теме «' + S.loadTopic + '»'}[S.loadHow] || 'Собираю подсказку');
         out.push(h('div', {class: 'stages'}, h('span', {class: 'st run'}, h('i', {class: 'spin'}), how)),
           h('div', {class: 'skel', 'aria-hidden': 'true'}, h('i'), h('i'), h('i'), h('i')),
-          h('div', {class: 'hint-sm'}, 'Жду ответа сервиса, не дольше ' + Math.round(HINT_TIMEOUT_MS / 1000) + ' с'),
           diagFold());
         return out;
       }
