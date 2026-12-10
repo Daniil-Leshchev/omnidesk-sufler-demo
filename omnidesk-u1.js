@@ -779,30 +779,6 @@ try {
 })();
 } catch (e) { }
 try {
-/*
- * «Подсказка ответа» (суфлёр ОА) - демо для страницы обращения Omnidesk U1.
- *
- * Включена всегда: флага включения нет, скрипт стартует на каждой странице обращения.
- *
- * Два режима данных:
- *   - демо (по умолчанию): данные карточки тестовые и зашиты в файл, сетевых запросов нет;
- *   - сервис (localStorage.csai_demo_api = адрес): карточка приходит из one-support-assistant
- *     (POST {адрес}/v1/panel/cases/{CurrentCaseId}/hint), туда же уходят события и отзывы
- *     (POST {адрес}/v1/panel/hints/{request_id}/events), список тем - GET {адрес}/v1/panel/topics.
- *     Сетевые запросы есть только в этом режиме и только по адресу из флага. В сервис уходят номер
- *     обращения, staff_id, триггер, ID ответа, выбранная тема, выбранное занятие, тип события, процент правки
- *     и причина «Плохо»; тексты поля ответа, переписки и значение «ID Умскул» не уходят.
- * Со страницы читается только: переменная CurrentCaseId, разметка (где правая колонка, поле ответа
- * и кнопка «Отправить», по тегам, id, классам и подписям кнопок), содержимое поля ответа - чтобы
- * спросить «Заменить?» и «Вернуть как было», и в состоянии «Нет ID Умскул» - пусто ли поле «ID Умскул»
- * в «Данных пользователя». Содержимое полей, текст черновика и значения фактов не логируются.
- *
- * Настройки (localStorage):
- *   csai_demo_layout = '2' | '1'       - карточка и полоса над полем ответа (по умолчанию) / кнопки в карточке, без полосы;
- *   csai_demo_send_cases = '[123,456]' - CurrentCaseId, где «Отправить» нажимает штатную кнопку;
- *   csai_demo_state = 'noid'           - (только демо) начать с «Нет ID Умскул» и ждать, когда заполнят поле «ID Умскул»;
- *   csai_demo_api = 'http://localhost:8000' - режим сервиса: адрес one-support-assistant, без «/» в конце;
- */
 (function () {
   'use strict';
 
@@ -822,14 +798,14 @@ try {
   }
 
   function start() {
-    const VERSION = '2026-12-09.2';
+    const VERSION = '2026-12-10.1';
+    const API_BASE_URL = 'http://127.0.0.1:8000';
     const PREVIOUS_HINT_KEY = 'csai_demo_previous_hint';
     const PREVIOUS_HINT_TTL_MS = 30 * 60 * 1000;
     const WAITING_TITLE = 'Ждём ответ ученика';
     const LAYOUT_KEY = 'csai_demo_layout';
     const SEND_KEY = 'csai_demo_send_cases';
     const STATE_KEY = 'csai_demo_state';
-    const API_KEY = 'csai_demo_api';
     const HINT_TIMEOUT_MS = 45000;
     const EVENT_TIMEOUT_MS = 8000;
     const POLL_MS = 1000;
@@ -1084,13 +1060,13 @@ try {
       warns: [], firstDo: [], facts: [], regs: [], handoff: '', why: {lead: '', items: []}, msgTime: '', fromCache: false, stale: false, cands: []};
 
     /* ---------- режим сервиса: адрес и staff_id ---------- */
-    function readApi() {
-      const raw = String(lsGet(API_KEY) || '').trim();
+    function parseApiBaseUrl(value) {
+      const raw = value.trim();
       if (!raw) return {base: '', bad: ''};
       const v = raw.replace(/\/+$/, '');
       return /^https?:\/\/[^\s/?#]+$/i.test(v) ? {base: v, bad: ''} : {base: '', bad: raw.slice(0, 60)};
     }
-    let API = readApi();
+    const API = parseApiBaseUrl(API_BASE_URL);
     function apiOn() { return !!API.base; }
     function readStaff() {
       const own = Number(typeof CurrentStaffId !== 'undefined' ? CurrentStaffId : NaN);
@@ -2166,7 +2142,7 @@ try {
     }
 
     /* ---------- режим сервиса: запросы ----------
-     * Все сетевые вызовы скрипта - только через apiFetch, и только когда задан csai_demo_api.
+     * Все сетевые вызовы скрипта - только через apiFetch, и только когда задана API_BASE_URL.
      * В журнал идут метод, путь, статус, код ошибки и время; тела запросов и ответов - нет. */
     function apiFetch(method, path, body, ms) {
       if (!API.base) return Promise.resolve({ok: false, status: 0, data: null, ms: 0, kind: 'off'});
@@ -2413,17 +2389,14 @@ try {
         return false;
       })();
     }
-    // Список тем для «Другая тема» - один раз на адрес сервиса.
-    const TOPICS = {base: '', list: null, err: '', loading: false};
+    // Список тем для «Другая тема» загружается один раз за сеанс панели.
+    const TOPICS = {list: null, err: '', loading: false};
     function loadTopics() {
       if (!apiOn()) return;
-      if (TOPICS.base !== API.base) Object.assign(TOPICS, {base: API.base, list: null, err: '', loading: false});
       if (TOPICS.list || TOPICS.loading) return;
       TOPICS.loading = true;
       TOPICS.err = '';
-      const base = API.base;
       apiFetch('GET', '/v1/panel/topics', null, EVENT_TIMEOUT_MS).then(r => {
-        if (base !== API.base) return;
         TOPICS.loading = false;
         if (r.ok && r.data && Array.isArray(r.data.topics)) {
           TOPICS.list = r.data.topics.filter(t => t && t.topic_id).map(t => ({id: String(t.topic_id), title: String(t.title || t.topic_id)}));
@@ -3125,7 +3098,7 @@ button:disabled{cursor:default}
         ['Обращение', D.caseId + (D.caseSrc ? ' (' + D.caseSrc + ')' : '')],
         ['ID ответа', apiOn() ? (S.rid || 'нет - ответа сервиса ещё нет') : (S.mode === 'ready' ? S.rid : 'нет - подсказка не собрана')],
         ['Данные', apiOn() ? 'сервис ' + API.base + ' · staff_id ' + (readStaff() || 'нет')
-          : (API.bad ? 'демо: адрес в ' + API_KEY + ' не разобран (нужен вид http://localhost:8000) - сетевых запросов нет' : 'демо, зашиты в скрипт - сетевых запросов нет')],
+          : (API.bad ? 'демо: адрес в API_BASE_URL не разобран (нужен вид http://localhost:8000) - сетевых запросов нет' : 'демо, зашиты в скрипт - сетевых запросов нет')],
         ['Вариант', D.layout === '1' ? '1 - кнопки в карточке, без полосы' : '2 - карточка и полоса над полем ответа'],
         ['Состояние', modeLabel()],
         ['Отправка', (allowed.ok ? 'разрешена: ' : 'выключена: ') + allowed.why + ' · список ' + (sl.err ? sl.err : '[' + sl.list.join(', ') + ']')],
@@ -3893,7 +3866,7 @@ button:disabled{cursor:default}
 
     function noteApi() {
       if (API.base) log('режим сервиса: ' + API.base + ', staff_id ' + (readStaff() || 'нет') + ' - карточка и события через сервис');
-      else if (API.bad) warn(API_KEY + ' не разобран (нужен вид http://localhost:8000, без пути) - демо-данные, сетевых запросов нет');
+      else if (API.bad) warn('API_BASE_URL не разобран (нужен вид http://localhost:8000, без пути) - демо-данные, сетевых запросов нет');
       else log('режим сервиса выключен - демо-данные, сетевых запросов нет');
     }
     let pollTimer = 0;
@@ -3906,12 +3879,6 @@ button:disabled{cursor:default}
         if (!first) log('вариант: ' + lay);
         ensureAll(true, true);
         render();
-      }
-      const api = readApi();
-      if (api.base !== API.base || api.bad !== API.bad) {
-        API = api;
-        noteApi();
-        if (S.caseId) { const c = readCase(); S.caseId = null; onCase(c); }
       }
       if (noidWanted() !== D.noidFlag) {
         D.noidFlag = noidWanted();
@@ -3968,6 +3935,7 @@ button:disabled{cursor:default}
     const api = {
       active: true,
       version: VERSION,
+      apiBase: API.base,
       state: S,
       diag: D,
       report: () => { const t = diagText(); try { console.info(t); } catch (e) { /* без консоли */ } return t; },
