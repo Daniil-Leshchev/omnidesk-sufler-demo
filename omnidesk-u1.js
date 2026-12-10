@@ -798,7 +798,7 @@ try {
   }
 
   function start() {
-    const VERSION = '2026-12-10.1';
+    const VERSION = '2026-12-10.2';
     const API_BASE_URL = 'http://127.0.0.1:8000';
     const PREVIOUS_HINT_KEY = 'csai_demo_previous_hint';
     const PREVIOUS_HINT_TTL_MS = 30 * 60 * 1000;
@@ -807,6 +807,8 @@ try {
     const SEND_KEY = 'csai_demo_send_cases';
     const STATE_KEY = 'csai_demo_state';
     const HINT_TIMEOUT_MS = 45000;
+    const HINT_POLL_TIMEOUT_MS = 100000;
+    const HINT_POLL_REQUEST_MS = 5000;
     const EVENT_TIMEOUT_MS = 8000;
     const POLL_MS = 1000;
     const ID_POLL_MS = 3000;
@@ -1088,6 +1090,7 @@ try {
         sent: null, bad: null, badState: '', badSend: null, flags: {}, tok: 0,
         // режим сервиса: модель карточки из ответа, последний полученный ID ответа, номер запроса, ошибка
         hint: null, previousHint: null, lastRid: '', reqSeq: 0, loadHow: '', loadTopic: '', err: null,
+        hintJobRequest: null,
         // занятия на выбор: список, запомненный панелью, и занятие, выбранное менеджером (сервис свой выбор не помечает)
         lessonOpts: [], lessonPicked: null,
       };
@@ -2144,7 +2147,7 @@ try {
     /* ---------- режим сервиса: запросы ----------
      * Все сетевые вызовы скрипта - только через apiFetch, и только когда задана API_BASE_URL.
      * В журнал идут метод, путь, статус, код ошибки и время; тела запросов и ответов - нет. */
-    function apiFetch(method, path, body, ms) {
+    function apiFetch(method, path, body, ms, hintKey) {
       if (!API.base) return Promise.resolve({ok: false, status: 0, data: null, ms: 0, kind: 'off'});
       if (typeof window.fetch !== 'function') return Promise.resolve({ok: false, status: 0, data: null, ms: 0, kind: 'nofetch'});
       const t0 = Date.now();
@@ -2158,9 +2161,11 @@ try {
       });
       const call = (async () => {
         try {
+          const headers = body ? {'Content-Type': 'application/json'} : {'Accept': 'application/json'};
+          if (hintKey) headers['X-Hint-Key'] = hintKey;
           const res = await window.fetch(API.base + path, {
             method, mode: 'cors', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer',
-            headers: body ? {'Content-Type': 'application/json'} : {'Accept': 'application/json'},
+            headers,
             body: body ? JSON.stringify(body) : undefined, signal: ctrl ? ctrl.signal : undefined,
           });
           let data = null;
@@ -2186,10 +2191,13 @@ try {
       if (r.kind === 'http') return (r.data && r.data.message ? String(r.data.message).slice(0, 200) : 'Ответ ' + r.status + '.') + (r.data && r.data.code ? ' (' + r.data.code + ')' : '');
       return apiErrShort(r) + '.';
     }
-    function newEventId() {
+    function newEventId(secure) {
       try { if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID(); } catch (e) { /* ниже запасной путь */ }
       const b = new Uint8Array(16);
-      try { window.crypto.getRandomValues(b); } catch (e) { for (let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256); }
+      try { window.crypto.getRandomValues(b); } catch (e) {
+        if (secure) return null;
+        for (let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
+      }
       b[6] = (b[6] & 0x0f) | 0x40;
       b[8] = (b[8] & 0x3f) | 0x80;
       const x = Array.prototype.map.call(b, v => (v < 16 ? '0' : '') + v.toString(16)).join('');
@@ -2202,6 +2210,32 @@ try {
     }
     const TRIGGER_LABEL = {open: 'открытие обращения', refresh: '«Обновить»', umskul_id_filled: 'появился ID Умскул',
       topic_changed: 'другая тема', client_appended: 'клиент дописал'};
+
+    async function fetchHint(caseNum, body, current) {
+      const started = Date.now();
+      const signature = JSON.stringify([caseNum, body]);
+      const previous = S.hintJobRequest;
+      const key = previous && previous.signature === signature && previous.expiresAt > started
+        ? previous.key : newEventId(true);
+      if (key) S.hintJobRequest = {signature, key, expiresAt: started + HINT_POLL_TIMEOUT_MS};
+      let r = await apiFetch('POST', '/v1/panel/cases/' + caseNum + '/hint', body, HINT_TIMEOUT_MS, key);
+      const id = r.status === 202 && r.data && r.data.task_id;
+      if (key && typeof id === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id)) {
+        const deadline = started + HINT_POLL_TIMEOUT_MS;
+        while (current() && (r.status === 202 || r.kind === 'network' || r.kind === 'timeout')) {
+          const delay = Math.min(5000, Math.max(250, Number(r.data && r.data.retry_after_ms) || 1000));
+          const remaining = deadline - Date.now();
+          if (remaining <= delay) {
+            return {ok: false, status: 0, data: null, ms: Date.now() - started, kind: 'timeout'};
+          }
+          await new Promise(resolve => setTimeout(resolve, delay));
+          if (!current()) return r;
+          r = await apiFetch('GET', '/v1/panel/hints/' + id, null, Math.min(HINT_POLL_REQUEST_MS, deadline - Date.now()), key);
+        }
+      }
+      if (current() && r.status && r.status !== 202) S.hintJobRequest = null;
+      return Object.assign({}, r, {ms: Date.now() - started});
+    }
 
     async function requestHint(trigger, opts) {
       opts = opts || {};
@@ -2249,7 +2283,7 @@ try {
       D.req = hhmmss() + ' · ' + trigger + ' · обращение ' + caseNum + ' · жду ответа…';
       log('запрос подсказки: ' + trigger + ', обращение ' + caseNum + (parent ? ', прежний ID ответа ' + parent : '') + (opts.topicId ? ', тема ' + opts.topicId : ''));
       render();
-      const r = await apiFetch('POST', '/v1/panel/cases/' + caseNum + '/hint', body, HINT_TIMEOUT_MS);
+      const r = await fetchHint(caseNum, body, () => !stopped && tok === S.tok && seq === S.reqSeq);
       if (stopped) return;
       if (tok !== S.tok || seq !== S.reqSeq) {
         log('ответ сервиса на прежний запрос (' + trigger + ', обращение ' + caseNum + ') пришёл поздно - отброшен');
