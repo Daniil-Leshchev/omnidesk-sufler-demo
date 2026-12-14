@@ -799,7 +799,7 @@ try {
 
   function start() {
     const VERSION = '2026-12-10.2';
-    const API_BASE_URL = 'http://127.0.0.1:8000';
+    const API_BASE_URL = 'https://autodep-stage-one-support-assistant.dev.vk.umschool.dev';
     const PREVIOUS_HINT_KEY = 'csai_demo_previous_hint';
     const PREVIOUS_HINT_TTL_MS = 30 * 60 * 1000;
     const WAITING_TITLE = 'Ждём ответ ученика';
